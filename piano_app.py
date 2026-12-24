@@ -315,6 +315,11 @@ class PianoPracticaApp(Gtk.Window):
         self.final_total = 0
         self._thumb_cache: Dict[Tuple[str, int], Optional[GdkPixbuf.Pixbuf]] = {}
         self._song_meta_cache: Dict[str, CancionMIDI] = {}
+        self._card_buttons: Dict[str, Gtk.Button] = {}
+        self._active_card_path: Optional[str] = None
+        self._timeline_drag_mode: Optional[str] = None
+        self._timeline_select_anchor_bar: int = 1
+        self._syncing_loop_spins: bool = False
 
         self._construir_ui()
         self.refrescar_midi()
@@ -472,12 +477,32 @@ class PianoPracticaApp(Gtk.Window):
         self.stack.set_transition_duration(220)
         root.pack_start(self.stack, True, True, 0)
 
+        piano_page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+
+        self.timeline = Gtk.DrawingArea()
+        self.timeline.set_size_request(-1, 38)
+        self.timeline.add_events(
+            Gdk.EventMask.BUTTON_PRESS_MASK
+            | Gdk.EventMask.BUTTON_RELEASE_MASK
+            | Gdk.EventMask.POINTER_MOTION_MASK
+        )
+        self.timeline.set_tooltip_text(
+            'Clic/arrastrar: mover posición · Shift+arrastrar o clic derecho: crear bucle [A–B] · Arrastra manijas A/B'
+        )
+        self.timeline.connect('draw', self.on_draw_timeline)
+        self.timeline.connect('button-press-event', self.on_timeline_press)
+        self.timeline.connect('motion-notify-event', self.on_timeline_motion)
+        self.timeline.connect('button-release-event', self.on_timeline_release)
+        piano_page.pack_start(self.timeline, False, False, 0)
+
         self.canvas = Gtk.DrawingArea()
         self.canvas.add_events(Gdk.EventMask.BUTTON_PRESS_MASK | Gdk.EventMask.BUTTON_RELEASE_MASK)
         self.canvas.connect('draw', self.on_draw)
         self.canvas.connect('button-press-event', self.on_canvas_press)
         self.canvas.connect('button-release-event', self.on_canvas_release)
-        self.stack.add_named(self.canvas, 'piano')
+        piano_page.pack_start(self.canvas, True, True, 0)
+
+        self.stack.add_named(piano_page, 'piano')
 
         # Vista Biblioteca: Izquierda = Tarjetas por sección | Derecha = Preview completo del MIDI
         lib_paned = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
@@ -565,6 +590,8 @@ class PianoPracticaApp(Gtk.Window):
     def _poblar_biblioteca(self):
         for child in self.lib_box.get_children():
             self.lib_box.remove(child)
+        self._card_buttons.clear()
+        self._active_card_path = None
 
         secciones = [
             ('✨ Nuevos MIDIs (Descargas de hoy)', CANCIONES_DIR / 'nuevos_deltarune'),
@@ -594,7 +621,12 @@ class PianoPracticaApp(Gtk.Window):
             flow.set_row_spacing(10)
 
             for p in archivos:
-                flow.add(self._crear_tarjeta_cancion(p))
+                btn = self._crear_tarjeta_cancion(p)
+                rp = str(p)
+                self._card_buttons[rp] = btn
+                if btn.get_name() == 'song_card_active':
+                    self._active_card_path = rp
+                flow.add(btn)
 
             self.lib_box.pack_start(flow, False, False, 0)
 
@@ -637,7 +669,8 @@ class PianoPracticaApp(Gtk.Window):
         secs = int(midi_obj.duration % 60)
         lbl_s = Gtk.Label(xalign=0)
         lbl_s.set_markup(
-            f'<span foreground="{accent}" size="8800" weight="bold">{mins}:{secs:02d} · {midi_obj.total_measures} comp. · {len(midi_obj.notes)} notas</span>'
+            f'<span foreground="{accent}" size="8800" weight="bold">'
+            f'{mins}:{secs:02d} · {midi_obj.total_measures} comp. · {GLib.markup_escape_text(midi_obj.difficulty)}</span>'
         )
         info.pack_start(lbl_s, False, False, 0)
 
@@ -662,12 +695,24 @@ class PianoPracticaApp(Gtk.Window):
         md = sum(1 for n in c.notes if n.hand == 'right')
         mins = int(c.duration // 60)
         secs = int(c.duration % 60)
+        key_txt = f'  ·  🎼 {GLib.markup_escape_text(c.key_signature)}' if c.key_signature else ''
+        compas_txt = f'{c.time_sig_num}/{c.time_sig_den}'
+        oor_txt = (
+            f'\n<span foreground="#f59e0b" size="9000">⚠ {c.out_of_range_count} notas fuera del rango 61 teclas (C2–C7)</span>'
+            if c.out_of_range_count > 0 else ''
+        )
         self.prev_stats.set_markup(
             f'<span foreground="{accent}" size="10000" weight="bold">'
-            f'⏱ {mins}:{secs:02d}  ·  ♩ {c.bpm:.0f} BPM  ·  {c.total_measures} compases\n'
-            f'🔴 MI: {mi} notas   ·   🔵 MD: {md} notas</span>'
+            f'⏱ {mins}:{secs:02d}  ·  ♩ {c.bpm:.0f} BPM  ·  {compas_txt}{key_txt}\n'
+            f'{c.total_measures} compases  ·  Nivel: {GLib.markup_escape_text(c.difficulty)}\n'
+            f'🔴 MI: {mi} notas   ·   🔵 MD: {md} notas</span>{oor_txt}'
         )
-        self._poblar_biblioteca()
+
+        if self._active_card_path and self._active_card_path in self._card_buttons:
+            self._card_buttons[self._active_card_path].set_name('song_card')
+        if ruta in self._card_buttons:
+            self._card_buttons[ruta].set_name('song_card_active')
+        self._active_card_path = ruta
         self.prev_canvas.queue_draw()
 
     def on_draw_preview(self, widget, cr: cairo.Context):
@@ -721,10 +766,10 @@ class PianoPracticaApp(Gtk.Window):
 
     def on_toggle_library(self, btn):
         if btn.get_active():
+            if not self._card_buttons:
+                self._poblar_biblioteca()
             if self.current_song_path and not self.preview_song_path:
                 self._mostrar_preview(self.current_song_path)
-            else:
-                self._poblar_biblioteca()
             self.stack.set_visible_child_name('biblioteca')
         else:
             self.stack.set_visible_child_name('piano')
@@ -748,10 +793,14 @@ class PianoPracticaApp(Gtk.Window):
         if len(titulo_corto) > 22:
             titulo_corto = titulo_corto[:20] + '…'
         self.btn_library.set_label(f'🎵 {titulo_corto} ▾')
+        self._syncing_loop_spins = True
         self.spin_start.set_range(1, max(1, self.song.total_measures))
         self.spin_end.set_range(1, max(1, self.song.total_measures))
         self.spin_start.set_value(1)
         self.spin_end.set_value(min(4, max(1, self.song.total_measures)))
+        self.loop_start_bar = 1
+        self.loop_end_bar = min(4, max(1, self.song.total_measures))
+        self._syncing_loop_spins = False
         self.reiniciar_cancion()
 
     def refrescar_midi(self):
@@ -921,6 +970,7 @@ class PianoPracticaApp(Gtk.Window):
         self.visual_time = self.current_time
         self.actualizar_info()
         self.canvas.queue_draw()
+        self.timeline.queue_draw()
 
     def detener_notas_salida(self):
         if self.midi_out is not None:
@@ -1057,6 +1107,7 @@ class PianoPracticaApp(Gtk.Window):
         self.actualizar_info()
         if self.stack.get_visible_child_name() == 'piano':
             self.canvas.queue_draw()
+            self.timeline.queue_draw()
         return True
 
     def actualizar_info(self):
@@ -1398,6 +1449,237 @@ class PianoPracticaApp(Gtk.Window):
             cr.move_to(bx_c + (bw_c - e4.width) / 2.0, by_c + 158)
             cr.show_text(tip_r)
 
+    def _measure_to_time(self, bar: int) -> float:
+        if not self.song or not self.song.measure_times:
+            return 0.0
+        for m_num, m_t in self.song.measure_times:
+            if m_num >= bar:
+                return min(self.song.duration, max(0.0, m_t))
+        return self.song.duration
+
+    def _time_to_measure(self, t: float) -> int:
+        if not self.song or not self.song.measure_times:
+            return 1
+        res = 1
+        for m_num, m_t in self.song.measure_times:
+            if m_num > self.song.total_measures:
+                break
+            if m_t <= t + 1e-4:
+                res = m_num
+            else:
+                break
+        return max(1, min(self.song.total_measures, res))
+
+    def _sync_loop_ui(self):
+        self._syncing_loop_spins = True
+        self.spin_start.set_value(self.loop_start_bar)
+        self.spin_end.set_value(self.loop_end_bar)
+        if self.chk_loop.get_active() != self.loop_enabled:
+            self.chk_loop.set_active(self.loop_enabled)
+        self._syncing_loop_spins = False
+        self.timeline.queue_draw()
+
+    def _saltar_a_tiempo(self, target_t: float):
+        if not self.song:
+            return
+        t = max(0.0, min(self.song.duration, target_t))
+        self.detener_notas_salida()
+        self.step_satisfied_notes.clear()
+        self.normal_hit_notes.clear()
+        self.pressed_notes.clear()
+        self.show_score_banner = False
+
+        idx_found = len(self.song.steps)
+        for idx, st in enumerate(self.song.steps):
+            if st.time >= t - 0.02:
+                idx_found = idx
+                break
+        self.step_idx = idx_found
+        if self.mode == 'practica' and self.step_idx < len(self.song.steps):
+            self._avanzar_si_no_hay_notas_de_mano()
+            self.visual_time = self.current_time
+        else:
+            self.current_time = t
+            self.visual_time = t
+        self.actualizar_info()
+        self.canvas.queue_draw()
+        self.timeline.queue_draw()
+
+    def _timeline_x_to_time(self, x: float, w: float) -> float:
+        if not self.song or self.song.duration <= 0:
+            return 0.0
+        pad_x = 12.0
+        uw = max(1.0, w - 2.0 * pad_x)
+        frac = max(0.0, min(1.0, (x - pad_x) / uw))
+        return frac * self.song.duration
+
+    def on_draw_timeline(self, widget, cr: cairo.Context):
+        w = widget.get_allocated_width()
+        h = widget.get_allocated_height()
+
+        cr.set_source_rgb(0.028, 0.043, 0.075)
+        cr.rectangle(0, 0, w, h)
+        cr.fill()
+        cr.set_source_rgb(0.118, 0.161, 0.231)
+        cr.set_line_width(1.0)
+        cr.move_to(0, h - 0.5)
+        cr.line_to(w, h - 0.5)
+        cr.stroke()
+
+        pad_x = 12.0
+        uw = max(1.0, w - 2.0 * pad_x)
+        bar_y, bar_h = 6.0, h - 12.0
+
+        rounded_rect(cr, pad_x, bar_y, uw, bar_h, 6.0)
+        cr.set_source_rgb(0.055, 0.082, 0.135)
+        cr.fill_preserve()
+        cr.set_source_rgba(0.20, 0.28, 0.40, 0.65)
+        cr.set_line_width(1.0)
+        cr.stroke()
+
+        c = self.song
+        if not c or c.duration <= 0:
+            cr.select_font_face('Sans', cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_NORMAL)
+            cr.set_font_size(11)
+            cr.set_source_rgba(0.58, 0.64, 0.74, 0.8)
+            cr.move_to(pad_x + 10, bar_y + bar_h * 0.68)
+            cr.show_text('Sin canción cargada')
+            return
+
+        stride = max(1, len(c.notes) // 360)
+        for n in c.notes[::stride]:
+            nx = pad_x + (n.start / c.duration) * uw
+            if n.hand == 'left':
+                cr.set_source_rgba(*COL_LEFT, 0.28)
+                cr.rectangle(nx, bar_y + bar_h * 0.55, 2.0, bar_h * 0.35)
+            else:
+                cr.set_source_rgba(*COL_RIGHT, 0.28)
+                cr.rectangle(nx, bar_y + bar_h * 0.12, 2.0, bar_h * 0.35)
+            cr.fill()
+
+        total_m = max(1, c.total_measures)
+        max_labels = max(1, int(uw // 42))
+        step_m = max(1, int(math.ceil(total_m / max_labels)))
+        cr.select_font_face('Sans', cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
+        cr.set_font_size(9.5)
+        for m_num, m_t in c.measure_times:
+            if m_num > total_m:
+                break
+            mx = pad_x + (m_t / c.duration) * uw
+            cr.set_source_rgba(1.0, 1.0, 1.0, 0.10)
+            cr.set_line_width(1.0)
+            cr.move_to(mx, bar_y + 1)
+            cr.line_to(mx, bar_y + bar_h - 1)
+            cr.stroke()
+            if (m_num - 1) % step_m == 0:
+                cr.set_source_rgba(0.70, 0.78, 0.88, 0.55)
+                cr.move_to(mx + 3, bar_y + bar_h - 4)
+                cr.show_text(str(m_num))
+
+        prog_x = pad_x + max(0.0, min(1.0, self.visual_time / c.duration)) * uw
+        rounded_rect(cr, pad_x, bar_y, max(2.0, prog_x - pad_x), bar_h, 6.0)
+        cr.set_source_rgba(0.02, 0.72, 0.96, 0.16)
+        cr.fill()
+
+        if self.loop_enabled:
+            t_a = self._measure_to_time(self.loop_start_bar)
+            t_b = self._measure_to_time(self.loop_end_bar + 1)
+            x_a = pad_x + (t_a / c.duration) * uw
+            x_b = max(x_a + 12.0, pad_x + (t_b / c.duration) * uw)
+
+            cr.set_source_rgba(0.98, 0.78, 0.20, 0.22)
+            cr.rectangle(x_a, bar_y, x_b - x_a, bar_h)
+            cr.fill()
+
+            cr.set_source_rgba(0.98, 0.80, 0.24, 0.92)
+            cr.set_line_width(2.0)
+            cr.move_to(x_a, bar_y + 1)
+            cr.line_to(x_b, bar_y + 1)
+            cr.move_to(x_a, bar_y + bar_h - 1)
+            cr.line_to(x_b, bar_y + bar_h - 1)
+            cr.stroke()
+
+            for hx, tag in ((x_a, 'A'), (x_b, 'B')):
+                rounded_rect(cr, hx - 7.0, bar_y + 2.0, 14.0, bar_h - 4.0, 4.0)
+                cr.set_source_rgb(0.98, 0.78, 0.20)
+                cr.fill()
+                cr.set_source_rgb(0.05, 0.07, 0.11)
+                cr.set_font_size(9.5)
+                ext = cr.text_extents(tag)
+                cr.move_to(hx - ext.width / 2.0, bar_y + bar_h / 2.0 + ext.height / 2.0)
+                cr.show_text(tag)
+
+        cr.set_source_rgba(0.22, 0.88, 1.0, 0.98)
+        cr.set_line_width(2.2)
+        cr.move_to(prog_x, bar_y - 2)
+        cr.line_to(prog_x, bar_y + bar_h + 2)
+        cr.stroke()
+
+        cr.new_path()
+        cr.move_to(prog_x, bar_y + 2)
+        cr.line_to(prog_x - 4.5, bar_y - 3.5)
+        cr.line_to(prog_x + 4.5, bar_y - 3.5)
+        cr.close_path()
+        cr.set_source_rgb(0.45, 0.93, 1.0)
+        cr.fill()
+
+    def on_timeline_press(self, widget, event):
+        if not self.song or self.song.duration <= 0:
+            return False
+        w = widget.get_allocated_width()
+        pad_x = 12.0
+        uw = max(1.0, w - 2.0 * pad_x)
+
+        if self.loop_enabled and event.button == 1 and not (event.state & Gdk.ModifierType.SHIFT_MASK):
+            x_a = pad_x + (self._measure_to_time(self.loop_start_bar) / self.song.duration) * uw
+            x_b = pad_x + (self._measure_to_time(self.loop_end_bar + 1) / self.song.duration) * uw
+            if abs(event.x - x_a) <= 10.0:
+                self._timeline_drag_mode = 'loop_a'
+                return True
+            if abs(event.x - x_b) <= 10.0:
+                self._timeline_drag_mode = 'loop_b'
+                return True
+
+        t = self._timeline_x_to_time(event.x, w)
+        if event.button == 3 or (event.state & Gdk.ModifierType.SHIFT_MASK):
+            bar = self._time_to_measure(t)
+            self._timeline_drag_mode = 'loop_select'
+            self._timeline_select_anchor_bar = bar
+            self.loop_enabled = True
+            self.loop_start_bar = bar
+            self.loop_end_bar = bar
+            self._sync_loop_ui()
+            return True
+
+        self._timeline_drag_mode = 'seek'
+        self._saltar_a_tiempo(t)
+        return True
+
+    def on_timeline_motion(self, widget, event):
+        if not self._timeline_drag_mode or not self.song or self.song.duration <= 0:
+            return False
+        w = widget.get_allocated_width()
+        t = self._timeline_x_to_time(event.x, w)
+        bar = self._time_to_measure(t)
+
+        if self._timeline_drag_mode == 'seek':
+            self._saltar_a_tiempo(t)
+        elif self._timeline_drag_mode == 'loop_a':
+            self.loop_start_bar = max(1, min(bar, self.loop_end_bar))
+            self._sync_loop_ui()
+        elif self._timeline_drag_mode == 'loop_b':
+            self.loop_end_bar = min(self.song.total_measures, max(bar, self.loop_start_bar))
+            self._sync_loop_ui()
+        elif self._timeline_drag_mode == 'loop_select':
+            self.loop_start_bar = min(self._timeline_select_anchor_bar, bar)
+            self.loop_end_bar = max(self._timeline_select_anchor_bar, bar)
+            self._sync_loop_ui()
+        return True
+
+    def on_timeline_release(self, widget, event):
+        self._timeline_drag_mode = None
+        return True
+
     def _nota_en_punto(self, x: float, y: float) -> Optional[int]:
         for n in range(MIN_NOTE, MAX_NOTE + 1):
             if is_black(n):
@@ -1427,8 +1709,48 @@ class PianoPracticaApp(Gtk.Window):
         self.canvas.queue_draw()
 
     def on_key_press(self, widget, event):
-        if event.keyval == Gdk.KEY_space and self.stack.get_visible_child_name() == 'piano':
+        focus = self.get_focus()
+        if isinstance(focus, (Gtk.Entry, Gtk.SpinButton)):
+            return False
+
+        kv = event.keyval
+        if kv in (Gdk.KEY_b, Gdk.KEY_B):
+            self.btn_library.set_active(not self.btn_library.get_active())
+            return True
+
+        if self.stack.get_visible_child_name() != 'piano':
+            return False
+
+        if kv == Gdk.KEY_space:
             self.on_toggle_play()
+            return True
+        if kv in (Gdk.KEY_r, Gdk.KEY_R):
+            self.reiniciar_cancion()
+            return True
+        if kv in (Gdk.KEY_l, Gdk.KEY_L):
+            self.chk_loop.set_active(not self.chk_loop.get_active())
+            return True
+        if kv in (Gdk.KEY_Left, Gdk.KEY_Right) and self.song:
+            salto = 4 if (event.state & Gdk.ModifierType.SHIFT_MASK) else 1
+            compas_actual = self._time_to_measure(self.current_time)
+            destino = compas_actual - salto if kv == Gdk.KEY_Left else compas_actual + salto
+            destino = max(1, min(self.song.total_measures, destino))
+            self._saltar_a_tiempo(self._measure_to_time(destino))
+            return True
+        if kv in (Gdk.KEY_plus, Gdk.KEY_equal, Gdk.KEY_KP_Add):
+            self.scale_speed.set_value(min(120, self.scale_speed.get_value() + 5))
+            return True
+        if kv in (Gdk.KEY_minus, Gdk.KEY_KP_Subtract):
+            self.scale_speed.set_value(max(25, self.scale_speed.get_value() - 5))
+            return True
+        if kv == Gdk.KEY_1:
+            self.mode_btns['practica'].set_active(True)
+            return True
+        if kv == Gdk.KEY_2:
+            self.mode_btns['normal'].set_active(True)
+            return True
+        if kv == Gdk.KEY_3:
+            self.mode_btns['demo'].set_active(True)
             return True
         return False
 
@@ -1480,19 +1802,26 @@ class PianoPracticaApp(Gtk.Window):
         self.spanish_names = spanish
         self.actualizar_info()
         self.canvas.queue_draw()
+        self.timeline.queue_draw()
 
     def on_speed_changed(self, scale):
         self.speed = scale.get_value() / 100.0
 
     def on_loop_toggled(self, chk):
+        if self._syncing_loop_spins:
+            return
         self.loop_enabled = chk.get_active()
         self.on_loop_range_changed()
+        self.timeline.queue_draw()
 
     def on_loop_range_changed(self, *_):
+        if self._syncing_loop_spins:
+            return
         a = int(self.spin_start.get_value())
         b = int(self.spin_end.get_value())
         self.loop_start_bar = min(a, b)
         self.loop_end_bar = max(a, b)
+        self.timeline.queue_draw()
 
     def on_open_midi(self, *_):
         dialog = Gtk.FileChooserDialog(
