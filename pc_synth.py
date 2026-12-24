@@ -21,19 +21,34 @@ def _buscar_lib_rust() -> Optional[Path]:
     return None
 
 
-def _buscar_soundfont() -> Optional[Path]:
+def listar_soundfonts(extra_path: Optional[str] = None) -> List[Path]:
+    """Devuelve todos los archivos .sf2 detectados en carpetas estándar + ruta personalizada."""
     carpetas = [
         BASE_DIR / 'soundfonts',
         Path.home() / '.local' / 'share' / 'piano-neon',
         Path('/usr/share/sounds/sf2'),
     ]
+    vistos = set()
+    encontrados: List[Path] = []
+    if extra_path:
+        ep = Path(extra_path)
+        if ep.is_file() and ep.suffix.lower() == '.sf2':
+            r = str(ep.resolve())
+            vistos.add(r)
+            encontrados.append(ep)
     for carp in carpetas:
         if not carp.is_dir():
             continue
-        sf2s = sorted(carp.glob('*.sf2'))
-        if sf2s:
-            return sf2s[0]
-    return None
+        for sf in sorted(carp.glob('*.sf2')):
+            r = str(sf.resolve())
+            if r not in vistos:
+                vistos.add(r)
+                encontrados.append(sf)
+    return encontrados
+
+def _buscar_soundfont() -> Optional[Path]:
+    sf2s = listar_soundfonts()
+    return sf2s[0] if sf2s else None
 
 
 class RustAudioSynth:
@@ -55,16 +70,24 @@ class RustAudioSynth:
         self._lib.piano_audio_load_sf2.restype = ctypes.c_int
         self._lib.piano_audio_has_sf2.argtypes = [ctypes.c_void_p]
         self._lib.piano_audio_has_sf2.restype = ctypes.c_int
+        self._has_vol = hasattr(self._lib, 'piano_audio_set_volume')
+        if self._has_vol:
+            self._lib.piano_audio_set_volume.argtypes = [ctypes.c_void_p, ctypes.c_float]
+        self._has_rev = hasattr(self._lib, 'piano_audio_set_reverb')
+        if self._has_rev:
+            self._lib.piano_audio_set_reverb.argtypes = [ctypes.c_void_p, ctypes.c_float]
+        self._has_unload = hasattr(self._lib, 'piano_audio_unload_sf2')
+        if self._has_unload:
+            self._lib.piano_audio_unload_sf2.argtypes = [ctypes.c_void_p]
 
         self._ptr = self._lib.piano_audio_new()
         if not self._ptr:
             raise RuntimeError('No se pudo inicializar PianoAudioEngine en Rust')
         self.running = False
         self.sf2_name: Optional[str] = None
-
-        sf2 = _buscar_soundfont()
-        if sf2 is not None:
-            self.load_soundfont(sf2)
+        self.sf2_path: Optional[str] = None
+        self.volume: float = 1.0
+        self.reverb: float = 0.28
 
     @property
     def backend_name(self) -> str:
@@ -78,7 +101,24 @@ class RustAudioSynth:
         ok = bool(self._lib.piano_audio_load_sf2(self._ptr, str(path).encode('utf-8')))
         if ok:
             self.sf2_name = Path(path).stem
+            self.sf2_path = str(path)
         return ok
+
+    def unload_soundfont(self):
+        if self._ptr and self._has_unload:
+            self._lib.piano_audio_unload_sf2(self._ptr)
+        self.sf2_name = None
+        self.sf2_path = None
+
+    def set_volume(self, vol: float):
+        self.volume = max(0.0, min(1.8, float(vol)))
+        if self._ptr and self._has_vol:
+            self._lib.piano_audio_set_volume(self._ptr, ctypes.c_float(self.volume))
+
+    def set_reverb(self, mix: float):
+        self.reverb = max(0.0, min(1.0, float(mix)))
+        if self._ptr and self._has_rev:
+            self._lib.piano_audio_set_reverb(self._ptr, ctypes.c_float(self.reverb))
 
     def start(self):
         if self.running or not self._ptr:
@@ -139,6 +179,18 @@ class PianoSynthPC:
     @property
     def backend_name(self) -> str:
         return 'Python · paplay (fallback)'
+
+    def load_soundfont(self, path: Path) -> bool:
+        return False
+
+    def unload_soundfont(self):
+        pass
+
+    def set_volume(self, vol: float):
+        pass
+
+    def set_reverb(self, mix: float):
+        pass
 
     def _build_click_wave(self, freq: float, dur: float, amp: float) -> np.ndarray:
         n = max(1, int(self.sr * dur))

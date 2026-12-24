@@ -25,6 +25,9 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
     'piano_ratio': 0.21,
     'staff_ratio': 0.34,
     'lib_preview_width': 380,
+    'sf2_path': '',
+    'audio_volume': 100,
+    'reverb_pct': 28,
 }
 
 

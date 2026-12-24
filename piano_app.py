@@ -4,6 +4,7 @@
 from bisect import bisect_left, bisect_right
 import math
 import random
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List, Optional, Set, Tuple
@@ -15,7 +16,7 @@ import cairo
 import mido
 
 from midi_loader import CancionMIDI, cargar_midi, midi_to_name
-from pc_synth import crear_sintetizador_pc
+from pc_synth import crear_sintetizador_pc, listar_soundfonts
 from progress_store import ProgressStore, SettingsStore
 from staff_renderer import draw_grand_staff
 
@@ -337,6 +338,87 @@ scale slider {
     border-radius: 12px;
     padding: 10px;
 }
+/* Panel lateral deslizable de Ajustes */
+#settings_drawer {
+    background-color: #0b111e;
+    border-left: 1px solid #1e293b;
+}
+#drawer_header {
+    background-color: #0f172a;
+    border-bottom: 1px solid #1e293b;
+    padding: 10px 14px;
+}
+#drawer_title {
+    color: #f8fafc;
+    font-size: 14px;
+    font-weight: 700;
+}
+#drawer_close_btn {
+    background-color: transparent;
+    color: #94a3b8;
+    border: none;
+    border-radius: 6px;
+    padding: 2px 8px;
+    font-weight: 700;
+}
+#drawer_close_btn:hover {
+    background-color: #1e293b;
+    color: #f8fafc;
+}
+#drawer_tabs {
+    background-color: #080d18;
+    border-bottom: 1px solid #1e293b;
+    padding: 6px 10px;
+}
+#drawer_tabs button {
+    background-color: transparent;
+    color: #94a3b8;
+    border: 1px solid transparent;
+    border-radius: 8px;
+    padding: 5px 10px;
+    font-size: 12px;
+    font-weight: 600;
+}
+#drawer_tabs button:hover {
+    background-color: #131d31;
+    color: #e2e8f0;
+}
+#drawer_tabs button:checked {
+    background-color: #152b47;
+    color: #38bdf8;
+    border-color: #38bdf8;
+}
+#drawer_section {
+    background-color: #0f172a;
+    border: 1px solid #1e293b;
+    border-radius: 10px;
+    padding: 11px 12px;
+}
+#drawer_sec_lbl {
+    color: #38bdf8;
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.5px;
+}
+#drawer_badge {
+    background-color: #12233b;
+    color: #7dd3fc;
+    border: 1px solid #1e3a5f;
+    border-radius: 7px;
+    padding: 5px 9px;
+    font-size: 11px;
+    font-weight: 600;
+}
+combobox button.combo {
+    background-color: #161e2e;
+    color: #e2e8f0;
+    border: 1px solid #334155;
+    border-radius: 7px;
+    padding: 4px 8px;
+}
+combobox button.combo:hover {
+    border-color: #38bdf8;
+}
 """.encode('utf-8')
 
 
@@ -456,12 +538,40 @@ class PianoPracticaApp(Gtk.Window):
         self.is_new_record: bool = False
         self._ghost_note_timers: Dict[int, float] = {}
 
+        # Audio avanzado (SoundFont .sf2, volumen y reverb)
+        self.sf2_path: str = str(self.settings.get('sf2_path', ''))
+        self.audio_volume: int = max(0, min(150, int(self.settings.get('audio_volume', 100))))
+        self.reverb_pct: int = max(0, min(100, int(self.settings.get('reverb_pct', 28))))
+        self.pc_synth.set_volume(self.audio_volume / 100.0)
+        self.pc_synth.set_reverb(self.reverb_pct / 100.0)
+        if self.sf2_path and self.sf2_path != '__none__':
+            p_sf2 = Path(self.sf2_path)
+            if p_sf2.is_file():
+                self.pc_synth.load_soundfont(p_sf2)
+            else:
+                self.sf2_path = ''
+        if self.sf2_path == '':
+            sf2s = listar_soundfonts()
+            if sf2s and self.pc_synth.load_soundfont(sf2s[0]):
+                self.sf2_path = str(sf2s[0])
+
+        # Cachés anti-microcortes y sondeo MIDI en hilo secundario
+        self._last_info_markup: str = ''
+        self._last_tl_draw_t: float = -1.0
+        self._text_ext_cache: Dict[Tuple[str, int], Tuple[float, float]] = {}
+        self._syncing_sf2_combo: bool = False
+        self._sf2_combo_paths: List[str] = []
+        self._midi_poll_stop = threading.Event()
+        self._midi_poll_pending: bool = False
+
         self._construir_ui()
         self.refrescar_midi()
         self._cargar_inicial()
 
+        self._midi_poll_thread = threading.Thread(target=self._midi_hotplug_loop, daemon=True)
+        self._midi_poll_thread.start()
+
         self.last_tick = GLib.get_monotonic_time()
-        self.last_midi_check = 0
         GLib.timeout_add(16, self.on_frame)
 
     def _construir_ui(self):
@@ -539,169 +649,12 @@ class PianoPracticaApp(Gtk.Window):
         self.btn_staff.connect('toggled', self.on_staff_toggled)
         topbar.pack_start(self.btn_staff, False, False, 2)
 
-        # Popover único de Ajustes
-        btn_opts = Gtk.MenuButton(label='⚙ Ajustes')
-        popover = Gtk.Popover()
-        pop_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
-        pop_box.set_margin_top(14)
-        pop_box.set_margin_bottom(14)
-        pop_box.set_margin_start(16)
-        pop_box.set_margin_end(16)
-
-        row_spd = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-        row_spd.pack_start(Gtk.Label(label='Velocidad %:'), False, False, 0)
-        self.scale_speed = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 25, 120, 5)
-        self.scale_speed.set_value(int(round(self.speed * 100)))
-        self.scale_speed.set_size_request(155, -1)
-        self.scale_speed.set_value_pos(Gtk.PositionType.RIGHT)
-        self.scale_speed.connect('value-changed', self.on_speed_changed)
-        row_spd.pack_start(self.scale_speed, True, True, 0)
-        pop_box.pack_start(row_spd, False, False, 0)
-
-        row_loop = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-        self.chk_loop = Gtk.CheckButton(label='Bucle compases:')
-        self.chk_loop.connect('toggled', self.on_loop_toggled)
-        row_loop.pack_start(self.chk_loop, False, False, 0)
-        self.spin_start = Gtk.SpinButton.new_with_range(1, 200, 1)
-        self.spin_start.set_value(1)
-        self.spin_start.connect('value-changed', self.on_loop_range_changed)
-        row_loop.pack_start(self.spin_start, False, False, 0)
-        row_loop.pack_start(Gtk.Label(label='a'), False, False, 0)
-        self.spin_end = Gtk.SpinButton.new_with_range(1, 200, 1)
-        self.spin_end.set_value(4)
-        self.spin_end.connect('value-changed', self.on_loop_range_changed)
-        row_loop.pack_start(self.spin_end, False, False, 0)
-        pop_box.pack_start(row_loop, False, False, 0)
-
-        # Notación segmentada en Ajustes
-        row_not = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-        row_not.pack_start(Gtk.Label(label='Notación:'), False, False, 0)
-        not_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=2)
-        not_box.set_name('seg_box')
-        rb_en = Gtk.RadioButton.new_with_label_from_widget(None, 'C D E')
-        rb_en.set_mode(False)
-        rb_en.set_name('seg_btn')
-        rb_en.set_active(not self.spanish_names)
-        rb_en.connect('toggled', lambda b: self._set_notation(False) if b.get_active() else None)
-        rb_es = Gtk.RadioButton.new_with_label_from_widget(rb_en, 'Do Re Mi')
-        rb_es.set_mode(False)
-        rb_es.set_name('seg_btn')
-        rb_es.set_active(self.spanish_names)
-        rb_es.connect('toggled', lambda b: self._set_notation(True) if b.get_active() else None)
-        not_box.pack_start(rb_en, False, False, 0)
-        not_box.pack_start(rb_es, False, False, 0)
-        row_not.pack_start(not_box, False, False, 0)
-
-        self.chk_pc_audio = Gtk.CheckButton(label='🔊 Audio PC')
-        self.chk_pc_audio.set_tooltip_text(f'Motor activo: {self.pc_synth.backend_name}')
-        self.chk_pc_audio.connect('toggled', self.on_pc_audio_toggled)
-        row_not.pack_end(self.chk_pc_audio, False, False, 0)
-        pop_box.pack_start(row_not, False, False, 0)
-
-        # Selector de Tema visual + HUD Concierto
-        row_theme = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-        row_theme.pack_start(Gtk.Label(label='Tema:'), False, False, 0)
-        theme_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=2)
-        theme_box.set_name('seg_box')
-        self.theme_btns: Dict[str, Gtk.RadioButton] = {}
-        prev_t = None
-        for tid in ('eclipse', 'neon', 'estudio'):
-            rb = Gtk.RadioButton.new_with_label_from_widget(prev_t, THEMES[tid]['label'])
-            rb.set_mode(False)
-            rb.set_name('seg_btn')
-            if prev_t is None:
-                prev_t = rb
-            if tid == self.theme_id:
-                rb.set_active(True)
-            rb.connect('toggled', self.on_theme_btn_toggled, tid)
-            theme_box.pack_start(rb, False, False, 0)
-            self.theme_btns[tid] = rb
-        row_theme.pack_start(theme_box, False, False, 0)
-        pop_box.pack_start(row_theme, False, False, 0)
-
-        self.chk_hud = Gtk.CheckButton(label='✨ Mostrar HUD concierto (título y compases)')
-        self.chk_hud.set_active(self.show_concert_hud)
-        self.chk_hud.connect('toggled', self.on_hud_toggled)
-        pop_box.pack_start(self.chk_hud, False, False, 0)
-
-        # Estilo de Partitura (Pergamino / Oscura)
-        row_staff = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-        row_staff.pack_start(Gtk.Label(label='Partitura:'), False, False, 0)
-        staff_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=2)
-        staff_box.set_name('seg_box')
-        self.staff_style_btns: Dict[str, Gtk.RadioButton] = {}
-        prev_st = None
-        for sid, slabel in (('parchment', 'Pergamino'), ('dark', 'Oscura')):
-            rb = Gtk.RadioButton.new_with_label_from_widget(prev_st, slabel)
-            rb.set_mode(False)
-            rb.set_name('seg_btn')
-            if prev_st is None:
-                prev_st = rb
-            if sid == self.staff_style:
-                rb.set_active(True)
-            rb.connect('toggled', self.on_staff_style_toggled, sid)
-            staff_box.pack_start(rb, False, False, 0)
-            self.staff_style_btns[sid] = rb
-        row_staff.pack_start(staff_box, False, False, 0)
-        pop_box.pack_start(row_staff, False, False, 0)
-
-        # Opacidad del Piano Roll (puente progresivo hacia lectura pura)
-        row_op = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-        row_op.pack_start(Gtk.Label(label='Notas cayendo:'), False, False, 0)
-        op_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=2)
-        op_box.set_name('seg_box')
-        prev_op = None
-        for op_val, op_lbl in ((1.0, '100%'), (0.4, '40%'), (0.0, '0%')):
-            rb = Gtk.RadioButton.new_with_label_from_widget(prev_op, op_lbl)
-            rb.set_mode(False)
-            rb.set_name('seg_btn')
-            if prev_op is None:
-                prev_op = rb
-            if abs(op_val - self.roll_opacity) < 0.01:
-                rb.set_active(True)
-            rb.connect('toggled', self.on_roll_opacity_toggled, op_val)
-            op_box.pack_start(rb, False, False, 0)
-        row_op.pack_start(op_box, False, False, 0)
-        pop_box.pack_start(row_op, False, False, 0)
-
-        # Tutor Inteligente (Fase 4): metrónomo, mano fantasma, auto-aceleración y compases difíciles
-        self.chk_metronome = Gtk.CheckButton(label='⏱ Metrónomo y cuenta atrás (M)')
-        self.chk_metronome.set_active(self.metronome_enabled)
-        self.chk_metronome.connect('toggled', self.on_metronome_toggled)
-        pop_box.pack_start(self.chk_metronome, False, False, 0)
-
-        self.chk_ghost = Gtk.CheckButton(label='👻 Mano fantasma (acompañar la otra mano · F)')
-        self.chk_ghost.set_active(self.ghost_hand)
-        self.chk_ghost.connect('toggled', self.on_ghost_hand_toggled)
-        pop_box.pack_start(self.chk_ghost, False, False, 0)
-
-        self.chk_auto_ramp = Gtk.CheckButton(label='📈 Auto-acelerar bucle (+5% si ≥95%)')
-        self.chk_auto_ramp.set_active(self.auto_ramp)
-        self.chk_auto_ramp.connect('toggled', self.on_auto_ramp_toggled)
-        pop_box.pack_start(self.chk_auto_ramp, False, False, 0)
-
-        btn_hard_loop = Gtk.Button(label='🎯 Bucle en compases difíciles (D)')
-        btn_hard_loop.set_tooltip_text('Crea un bucle automático sobre los 3 compases con más fallos')
-        btn_hard_loop.connect('clicked', self.on_loop_hardest_bars)
-        pop_box.pack_start(btn_hard_loop, False, False, 0)
-
-        btn_reset_layout = Gtk.Button(label='↕ Restablecer tamaños de paneles')
-        btn_reset_layout.set_tooltip_text('Restaura las alturas del Piano Roll, teclado y partitura, y el ancho de la biblioteca (o haz doble clic en un divisor)')
-        btn_reset_layout.connect('clicked', self.on_reset_layout)
-        pop_box.pack_start(btn_reset_layout, False, False, 0)
-
-        row_midi = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-        self.midi_lbl = Gtk.Label()
-        row_midi.pack_start(self.midi_lbl, True, True, 0)
-        btn_midi = Gtk.Button(label='🎹 Refrescar MIDI')
-        btn_midi.connect('clicked', lambda *_: self.refrescar_midi())
-        row_midi.pack_end(btn_midi, False, False, 0)
-        pop_box.pack_start(row_midi, False, False, 0)
-
-        pop_box.show_all()
-        popover.add(pop_box)
-        btn_opts.set_popover(popover)
-        topbar.pack_start(btn_opts, False, False, 0)
+        # Botón para abrir/cerrar el Panel Lateral de Ajustes (3 pestañas + lector .sf2)
+        self.btn_opts = Gtk.ToggleButton(label='⚙ Ajustes')
+        self.btn_opts.set_name('seg_btn')
+        self.btn_opts.set_tooltip_text('Abrir o cerrar el panel lateral de ajustes')
+        self.btn_opts.connect('toggled', self.on_toggle_settings_drawer)
+        topbar.pack_start(self.btn_opts, False, False, 0)
 
         btn_help = Gtk.Button(label='?')
         btn_help.set_tooltip_text('Ver atajos de teclado (? o F1)')
@@ -718,11 +671,18 @@ class PianoPracticaApp(Gtk.Window):
         self.info_lbl.set_halign(Gtk.Align.END)
         topbar.pack_end(self.info_lbl, True, True, 6)
 
+        # Cuerpo principal: Stack (Piano / Biblioteca) + Panel lateral deslizable de Ajustes
+        main_body = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
+        root.pack_start(main_body, True, True, 0)
+
         # Stack principal: Vista Piano Neón vs Biblioteca Visual con Preview
         self.stack = Gtk.Stack()
         self.stack.set_transition_type(Gtk.StackTransitionType.SLIDE_LEFT_RIGHT)
         self.stack.set_transition_duration(220)
-        root.pack_start(self.stack, True, True, 0)
+        main_body.pack_start(self.stack, True, True, 0)
+
+        self.settings_revealer = self._construir_drawer_ajustes()
+        main_body.pack_end(self.settings_revealer, False, False, 0)
 
         piano_page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
 
@@ -1092,6 +1052,399 @@ class PianoPracticaApp(Gtk.Window):
             if not self.playing:
                 self.on_toggle_play()
 
+    def _crear_seccion_drawer(self, titulo: str) -> Gtk.Box:
+        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        card.set_name('drawer_section')
+        lbl = Gtk.Label(label=titulo.upper())
+        lbl.set_name('drawer_sec_lbl')
+        lbl.set_halign(Gtk.Align.START)
+        card.pack_start(lbl, False, False, 0)
+        return card
+
+    def _construir_drawer_ajustes(self) -> Gtk.Revealer:
+        rev = Gtk.Revealer()
+        rev.set_transition_type(Gtk.RevealerTransitionType.SLIDE_LEFT)
+        rev.set_transition_duration(200)
+        rev.set_reveal_child(False)
+
+        drawer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        drawer.set_name('settings_drawer')
+        drawer.set_size_request(356, -1)
+
+        # Cabecera del panel lateral
+        hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        hdr.set_name('drawer_header')
+        lbl_t = Gtk.Label(label='⚙ Ajustes')
+        lbl_t.set_name('drawer_title')
+        lbl_t.set_halign(Gtk.Align.START)
+        hdr.pack_start(lbl_t, True, True, 0)
+        btn_close = Gtk.Button(label='✕')
+        btn_close.set_name('drawer_close_btn')
+        btn_close.set_tooltip_text('Cerrar panel de ajustes (Esc)')
+        btn_close.connect('clicked', lambda *_: self.btn_opts.set_active(False))
+        hdr.pack_end(btn_close, False, False, 0)
+        drawer.pack_start(hdr, False, False, 0)
+
+        # Stack de 3 pestañas: Audio, Visual, Práctica
+        self.settings_stack = Gtk.Stack()
+        self.settings_stack.set_transition_type(Gtk.StackTransitionType.SLIDE_LEFT_RIGHT)
+        self.settings_stack.set_transition_duration(160)
+
+        switcher = Gtk.StackSwitcher()
+        switcher.set_stack(self.settings_stack)
+        switcher.set_name('drawer_tabs')
+        switcher.set_homogeneous(True)
+        drawer.pack_start(switcher, False, False, 0)
+        drawer.pack_start(self.settings_stack, True, True, 0)
+
+        def wrap_scroll(content_box: Gtk.Box) -> Gtk.ScrolledWindow:
+            content_box.set_margin_top(12)
+            content_box.set_margin_bottom(14)
+            content_box.set_margin_start(12)
+            content_box.set_margin_end(12)
+            sc = Gtk.ScrolledWindow()
+            sc.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+            sc.add(content_box)
+            return sc
+
+        # ── PESTAÑA 1: AUDIO Y MIDI ──
+        tab_audio = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+
+        sec_motor = self._crear_seccion_drawer('Motor de audio PC')
+        self.lbl_audio_engine = Gtk.Label(label=f'⚡ {self.pc_synth.backend_name}')
+        self.lbl_audio_engine.set_name('drawer_badge')
+        self.lbl_audio_engine.set_halign(Gtk.Align.FILL)
+        self.lbl_audio_engine.set_xalign(0.0)
+        self.lbl_audio_engine.set_ellipsize(3)
+        sec_motor.pack_start(self.lbl_audio_engine, False, False, 0)
+
+        self.chk_pc_audio = Gtk.CheckButton(label='🔊 Reproducir audio por altavoces del PC')
+        self.chk_pc_audio.set_tooltip_text(f'Motor activo: {self.pc_synth.backend_name}')
+        self.chk_pc_audio.connect('toggled', self.on_pc_audio_toggled)
+        sec_motor.pack_start(self.chk_pc_audio, False, False, 0)
+
+        # Selector SoundFont (.sf2)
+        lbl_sf2 = Gtk.Label(label='Instrumento SoundFont (.sf2):')
+        lbl_sf2.set_halign(Gtk.Align.START)
+        sec_motor.pack_start(lbl_sf2, False, False, 0)
+
+        self.cmb_sf2 = Gtk.ComboBoxText()
+        self.cmb_sf2.connect('changed', self.on_sf2_combo_changed)
+        sec_motor.pack_start(self.cmb_sf2, False, False, 0)
+
+        row_sf2_btns = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        btn_imp_sf2 = Gtk.Button(label='📂 Importar .sf2')
+        btn_imp_sf2.set_tooltip_text('Cargar un archivo SoundFont (.sf2) de piano realista desde tu PC')
+        btn_imp_sf2.connect('clicked', self.on_import_sf2)
+        row_sf2_btns.pack_start(btn_imp_sf2, True, True, 0)
+        btn_ref_sf2 = Gtk.Button(label='↻')
+        btn_ref_sf2.set_tooltip_text('Volver a buscar archivos .sf2 en soundfonts/ y el sistema')
+        btn_ref_sf2.connect('clicked', lambda *_: self._refrescar_lista_sf2())
+        row_sf2_btns.pack_start(btn_ref_sf2, False, False, 0)
+        sec_motor.pack_start(row_sf2_btns, False, False, 0)
+
+        # Volumen maestro
+        row_vol = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        row_vol.pack_start(Gtk.Label(label='Volumen:'), False, False, 0)
+        self.scale_volume = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, 150, 5)
+        self.scale_volume.set_value(self.audio_volume)
+        self.scale_volume.set_digits(0)
+        self.scale_volume.set_value_pos(Gtk.PositionType.RIGHT)
+        self.scale_volume.connect('value-changed', self.on_volume_changed)
+        row_vol.pack_start(self.scale_volume, True, True, 0)
+        sec_motor.pack_start(row_vol, False, False, 0)
+
+        # Reverb de sala
+        row_rev = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        row_rev.pack_start(Gtk.Label(label='Reverb:'), False, False, 0)
+        self.scale_reverb = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, 100, 2)
+        self.scale_reverb.set_value(self.reverb_pct)
+        self.scale_reverb.set_digits(0)
+        self.scale_reverb.set_value_pos(Gtk.PositionType.RIGHT)
+        self.scale_reverb.connect('value-changed', self.on_reverb_changed)
+        row_rev.pack_start(self.scale_reverb, True, True, 0)
+        sec_motor.pack_start(row_rev, False, False, 0)
+        tab_audio.pack_start(sec_motor, False, False, 0)
+
+        sec_midi = self._crear_seccion_drawer('Teclado USB-MIDI')
+        self.midi_lbl = Gtk.Label()
+        self.midi_lbl.set_halign(Gtk.Align.START)
+        self.midi_lbl.set_line_wrap(True)
+        sec_midi.pack_start(self.midi_lbl, False, False, 0)
+        btn_midi = Gtk.Button(label='🎹 Refrescar dispositivos MIDI')
+        btn_midi.connect('clicked', lambda *_: self.refrescar_midi())
+        sec_midi.pack_start(btn_midi, False, False, 0)
+        tab_audio.pack_start(sec_midi, False, False, 0)
+
+        self.settings_stack.add_titled(wrap_scroll(tab_audio), 'audio', '🔊 Audio')
+
+        # ── PESTAÑA 2: VISUAL Y ESCENARIO ──
+        tab_vis = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+
+        sec_tema = self._crear_seccion_drawer('Escenario y tema')
+        theme_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=2)
+        theme_box.set_name('seg_box')
+        theme_box.set_homogeneous(True)
+        self.theme_btns: Dict[str, Gtk.RadioButton] = {}
+        prev_t = None
+        for tid in ('eclipse', 'neon', 'estudio'):
+            rb = Gtk.RadioButton.new_with_label_from_widget(prev_t, THEMES[tid]['label'])
+            rb.set_mode(False)
+            rb.set_name('seg_btn')
+            if prev_t is None:
+                prev_t = rb
+            if tid == self.theme_id:
+                rb.set_active(True)
+            rb.connect('toggled', self.on_theme_btn_toggled, tid)
+            theme_box.pack_start(rb, True, True, 0)
+            self.theme_btns[tid] = rb
+        sec_tema.pack_start(theme_box, False, False, 0)
+
+        self.chk_hud = Gtk.CheckButton(label='✨ Mostrar HUD concierto (título y compases)')
+        self.chk_hud.set_active(self.show_concert_hud)
+        self.chk_hud.connect('toggled', self.on_hud_toggled)
+        sec_tema.pack_start(self.chk_hud, False, False, 0)
+        tab_vis.pack_start(sec_tema, False, False, 0)
+
+        sec_lect = self._crear_seccion_drawer('Partitura y lectura')
+        row_staff = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        row_staff.pack_start(Gtk.Label(label='Partitura:'), False, False, 0)
+        staff_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=2)
+        staff_box.set_name('seg_box')
+        self.staff_style_btns: Dict[str, Gtk.RadioButton] = {}
+        prev_st = None
+        for sid, slabel in (('parchment', 'Pergamino'), ('dark', 'Oscura')):
+            rb = Gtk.RadioButton.new_with_label_from_widget(prev_st, slabel)
+            rb.set_mode(False)
+            rb.set_name('seg_btn')
+            if prev_st is None:
+                prev_st = rb
+            if sid == self.staff_style:
+                rb.set_active(True)
+            rb.connect('toggled', self.on_staff_style_toggled, sid)
+            staff_box.pack_start(rb, False, False, 0)
+            self.staff_style_btns[sid] = rb
+        row_staff.pack_end(staff_box, False, False, 0)
+        sec_lect.pack_start(row_staff, False, False, 0)
+
+        row_op = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        row_op.pack_start(Gtk.Label(label='Notas cayendo:'), False, False, 0)
+        op_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=2)
+        op_box.set_name('seg_box')
+        prev_op = None
+        for op_val, op_lbl in ((1.0, '100%'), (0.4, '40%'), (0.0, '0%')):
+            rb = Gtk.RadioButton.new_with_label_from_widget(prev_op, op_lbl)
+            rb.set_mode(False)
+            rb.set_name('seg_btn')
+            if prev_op is None:
+                prev_op = rb
+            if abs(op_val - self.roll_opacity) < 0.01:
+                rb.set_active(True)
+            rb.connect('toggled', self.on_roll_opacity_toggled, op_val)
+            op_box.pack_start(rb, False, False, 0)
+        row_op.pack_end(op_box, False, False, 0)
+        sec_lect.pack_start(row_op, False, False, 0)
+
+        row_not = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        row_not.pack_start(Gtk.Label(label='Notación:'), False, False, 0)
+        not_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=2)
+        not_box.set_name('seg_box')
+        rb_en = Gtk.RadioButton.new_with_label_from_widget(None, 'C D E')
+        rb_en.set_mode(False)
+        rb_en.set_name('seg_btn')
+        rb_en.set_active(not self.spanish_names)
+        rb_en.connect('toggled', lambda b: self._set_notation(False) if b.get_active() else None)
+        rb_es = Gtk.RadioButton.new_with_label_from_widget(rb_en, 'Do Re Mi')
+        rb_es.set_mode(False)
+        rb_es.set_name('seg_btn')
+        rb_es.set_active(self.spanish_names)
+        rb_es.connect('toggled', lambda b: self._set_notation(True) if b.get_active() else None)
+        not_box.pack_start(rb_en, False, False, 0)
+        not_box.pack_start(rb_es, False, False, 0)
+        row_not.pack_end(not_box, False, False, 0)
+        sec_lect.pack_start(row_not, False, False, 0)
+        tab_vis.pack_start(sec_lect, False, False, 0)
+
+        sec_lay = self._crear_seccion_drawer('Distribución de paneles')
+        btn_reset_layout = Gtk.Button(label='↕ Restablecer tamaños de paneles')
+        btn_reset_layout.set_tooltip_text('Restaura las alturas del Piano Roll, teclado y partitura, y el ancho de la biblioteca')
+        btn_reset_layout.connect('clicked', self.on_reset_layout)
+        sec_lay.pack_start(btn_reset_layout, False, False, 0)
+        tab_vis.pack_start(sec_lay, False, False, 0)
+
+        self.settings_stack.add_titled(wrap_scroll(tab_vis), 'visual', '🎨 Visual')
+
+        # ── PESTAÑA 3: PRÁCTICA Y ESTUDIO ──
+        tab_prac = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+
+        sec_tempo = self._crear_seccion_drawer('Tempo y bucle')
+        row_spd = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        row_spd.pack_start(Gtk.Label(label='Velocidad %:'), False, False, 0)
+        self.scale_speed = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 25, 120, 5)
+        self.scale_speed.set_value(int(round(self.speed * 100)))
+        self.scale_speed.set_digits(0)
+        self.scale_speed.set_value_pos(Gtk.PositionType.RIGHT)
+        self.scale_speed.connect('value-changed', self.on_speed_changed)
+        row_spd.pack_start(self.scale_speed, True, True, 0)
+        sec_tempo.pack_start(row_spd, False, False, 0)
+
+        self.chk_loop = Gtk.CheckButton(label='🔁 Activar bucle entre compases')
+        self.chk_loop.connect('toggled', self.on_loop_toggled)
+        sec_tempo.pack_start(self.chk_loop, False, False, 0)
+
+        row_loop = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        row_loop.pack_start(Gtk.Label(label='Desde:'), False, False, 0)
+        self.spin_start = Gtk.SpinButton.new_with_range(1, 200, 1)
+        self.spin_start.set_value(1)
+        self.spin_start.connect('value-changed', self.on_loop_range_changed)
+        row_loop.pack_start(self.spin_start, True, True, 0)
+        row_loop.pack_start(Gtk.Label(label='hasta'), False, False, 0)
+        self.spin_end = Gtk.SpinButton.new_with_range(1, 200, 1)
+        self.spin_end.set_value(4)
+        self.spin_end.connect('value-changed', self.on_loop_range_changed)
+        row_loop.pack_start(self.spin_end, True, True, 0)
+        sec_tempo.pack_start(row_loop, False, False, 0)
+        tab_prac.pack_start(sec_tempo, False, False, 0)
+
+        sec_tutor = self._crear_seccion_drawer('Tutor inteligente')
+        self.chk_metronome = Gtk.CheckButton(label='⏱ Metrónomo y cuenta atrás (M)')
+        self.chk_metronome.set_active(self.metronome_enabled)
+        self.chk_metronome.connect('toggled', self.on_metronome_toggled)
+        sec_tutor.pack_start(self.chk_metronome, False, False, 0)
+
+        self.chk_ghost = Gtk.CheckButton(label='👻 Mano fantasma (otra mano · F)')
+        self.chk_ghost.set_active(self.ghost_hand)
+        self.chk_ghost.connect('toggled', self.on_ghost_hand_toggled)
+        sec_tutor.pack_start(self.chk_ghost, False, False, 0)
+
+        self.chk_auto_ramp = Gtk.CheckButton(label='📈 Auto-acelerar bucle (+5% si ≥95%)')
+        self.chk_auto_ramp.set_active(self.auto_ramp)
+        self.chk_auto_ramp.connect('toggled', self.on_auto_ramp_toggled)
+        sec_tutor.pack_start(self.chk_auto_ramp, False, False, 0)
+
+        btn_hard_loop = Gtk.Button(label='🎯 Bucle en compases difíciles (D)')
+        btn_hard_loop.set_tooltip_text('Crea un bucle automático sobre los 3 compases con más fallos')
+        btn_hard_loop.connect('clicked', self.on_loop_hardest_bars)
+        sec_tutor.pack_start(btn_hard_loop, False, False, 0)
+        tab_prac.pack_start(sec_tutor, False, False, 0)
+
+        self.settings_stack.add_titled(wrap_scroll(tab_prac), 'practica', '🎯 Práctica')
+
+        self._refrescar_lista_sf2()
+        rev.add(drawer)
+        return rev
+
+    def on_toggle_settings_drawer(self, btn):
+        self.settings_revealer.set_reveal_child(btn.get_active())
+
+    def _refrescar_lista_sf2(self):
+        self._syncing_sf2_combo = True
+        try:
+            self.cmb_sf2.remove_all()
+            self._sf2_combo_paths = ['__none__']
+            self.cmb_sf2.append_text('🎹 Sintetizador integrado (Rust)')
+            extra = self.sf2_path if (self.sf2_path and self.sf2_path != '__none__') else None
+            sf2s = listar_soundfonts(extra_path=extra)
+            active_idx = 0
+            for sf in sf2s:
+                s_str = str(sf)
+                self._sf2_combo_paths.append(s_str)
+                self.cmb_sf2.append_text(f'🎼 {sf.stem}')
+                if self.sf2_path and str(Path(self.sf2_path)) == s_str:
+                    active_idx = len(self._sf2_combo_paths) - 1
+            self.cmb_sf2.set_active(active_idx)
+        finally:
+            self._syncing_sf2_combo = False
+        self._actualizar_badge_audio()
+
+    def _actualizar_badge_audio(self):
+        if hasattr(self, 'lbl_audio_engine'):
+            self.lbl_audio_engine.set_text(f'⚡ {self.pc_synth.backend_name}')
+        if hasattr(self, 'chk_pc_audio'):
+            self.chk_pc_audio.set_tooltip_text(f'Motor activo: {self.pc_synth.backend_name}')
+
+    def on_sf2_combo_changed(self, combo):
+        if self._syncing_sf2_combo:
+            return
+        idx = combo.get_active()
+        if idx < 0 or idx >= len(self._sf2_combo_paths):
+            return
+        target = self._sf2_combo_paths[idx]
+        if target == '__none__':
+            self.pc_synth.unload_soundfont()
+            self.sf2_path = '__none__'
+            self._actualizar_badge_audio()
+            self._guardar_preferencias()
+            self._show_toast('🎹 Sintetizador integrado Rust activo', (0.35, 0.85, 1.0))
+        else:
+            ok = self.pc_synth.load_soundfont(Path(target))
+            if ok:
+                self.sf2_path = target
+                self._actualizar_badge_audio()
+                self._guardar_preferencias()
+                self._show_toast(f'🎼 SoundFont cargado: {Path(target).stem}', (0.20, 0.94, 0.65))
+            else:
+                self._show_toast('⚠ No se pudo cargar ese archivo .sf2 (requiere motor Rust)', (1.0, 0.55, 0.25))
+                self._refrescar_lista_sf2()
+
+    def on_import_sf2(self, _btn):
+        dlg = Gtk.FileChooserDialog(
+            title='Seleccionar archivo SoundFont (.sf2)',
+            parent=self,
+            action=Gtk.FileChooserAction.OPEN,
+        )
+        dlg.add_buttons(
+            Gtk.STOCK_CANCEL, Gtk.ResponseType.CANCEL,
+            Gtk.STOCK_OPEN, Gtk.ResponseType.OK,
+        )
+        flt = Gtk.FileFilter()
+        flt.set_name('SoundFont (*.sf2)')
+        flt.add_pattern('*.sf2')
+        flt.add_pattern('*.SF2')
+        dlg.add_filter(flt)
+        resp = dlg.run()
+        chosen = dlg.get_filename() if resp == Gtk.ResponseType.OK else None
+        dlg.destroy()
+        if not chosen:
+            return
+        p_sf2 = Path(chosen)
+        if self.pc_synth.load_soundfont(p_sf2):
+            self.sf2_path = str(p_sf2)
+            self._refrescar_lista_sf2()
+            self._guardar_preferencias()
+            self._show_toast(f'🎼 SoundFont cargado: {p_sf2.stem}', (0.20, 0.94, 0.65))
+        else:
+            self._show_toast('⚠ Error al cargar .sf2 (verifica que ./build.sh esté compilado)', (1.0, 0.45, 0.30))
+
+    def on_volume_changed(self, scale):
+        self.audio_volume = int(round(scale.get_value()))
+        self.pc_synth.set_volume(self.audio_volume / 100.0)
+        self._guardar_preferencias()
+
+    def on_reverb_changed(self, scale):
+        self.reverb_pct = int(round(scale.get_value()))
+        self.pc_synth.set_reverb(self.reverb_pct / 100.0)
+        self._guardar_preferencias()
+
+    def _midi_hotplug_loop(self):
+        """Detecta teclados USB-MIDI en segundo plano sin bloquear el hilo GTK."""
+        while not self._midi_poll_stop.wait(3.5):
+            if self.playing or self.midi_in is not None or self._midi_poll_pending:
+                continue
+            try:
+                in_names = mido.get_input_names()
+                if any('through' not in n.lower() for n in in_names):
+                    self._midi_poll_pending = True
+                    GLib.idle_add(self._on_midi_hotplug_detected)
+            except Exception:
+                pass
+
+    def _on_midi_hotplug_detected(self):
+        self._midi_poll_pending = False
+        if self.midi_in is None:
+            self.refrescar_midi()
+        return False
+
     def on_toggle_library(self, btn):
         if btn.get_active():
             if not self._card_buttons or self._library_dirty:
@@ -1416,14 +1769,7 @@ class PianoPracticaApp(Gtk.Window):
         dt = min(0.05, (now - self.last_tick) / 1_000_000.0)
         self.last_tick = now
 
-        if not self.playing and self.midi_in is None and (now - self.last_midi_check) > 2_000_000:
-            self.last_midi_check = now
-            try:
-                in_names = mido.get_input_names()
-                if any('through' not in n.lower() for n in in_names):
-                    self.refrescar_midi()
-            except Exception:
-                pass
+
 
         for e in self.hit_effects:
             e.age += dt
@@ -1655,15 +2001,33 @@ class PianoPracticaApp(Gtk.Window):
 
         self.actualizar_info()
         if self.stack.get_visible_child_name() == 'piano':
-            self.canvas.queue_draw()
-            self.timeline.queue_draw()
+            needs_canvas = (
+                self.playing
+                or bool(self.hit_effects)
+                or bool(self.wrong_flash_notes)
+                or bool(self._key_press_anim)
+                or bool(self.pressed_notes)
+                or self.timing_feedback is not None
+                or self.toast_msg is not None
+                or self.countin_remaining > 0.0
+                or abs(self.current_time - self.visual_time) > 0.001
+                or any(v > 0.01 for v in self._viz_bars)
+            )
+            if needs_canvas:
+                self.canvas.queue_draw()
+            if (
+                abs(self.current_time - self._last_tl_draw_t) >= 0.045
+                or self._timeline_drag_mode is not None
+                or self._timeline_hover_x is not None
+            ):
+                self._last_tl_draw_t = self.current_time
+                self.timeline.queue_draw()
         return True
 
     def actualizar_info(self):
         if not self.song:
-            self.info_lbl.set_text('Sin canción')
-            return
-        if self.mode == 'practica':
+            markup = 'Sin canción'
+        elif self.mode == 'practica':
             if self.step_idx < len(self.song.steps):
                 paso = self.song.steps[self.step_idx]
                 req = sorted(self._step_requerido(paso))
@@ -1674,28 +2038,25 @@ class PianoPracticaApp(Gtk.Window):
                         partes.append(f'<span foreground="#38bdf8">✓ {nombre}</span>')
                     else:
                         partes.append(f'<span foreground="#fbbf24"><b>{nombre}</b></span>')
-                self.info_lbl.set_markup(
-                    f'<span size="14500">Compás {paso.measure}/{self.song.total_measures} · {" + ".join(partes)}</span>'
-                )
+                markup = f'<span size="14500">Compás {paso.measure}/{self.song.total_measures} · {" + ".join(partes)}</span>'
             else:
-                self.info_lbl.set_markup('<span size="14500" foreground="#38bdf8"><b>🎉 ¡Completada!</b></span>')
+                markup = '<span size="14500" foreground="#38bdf8"><b>🎉 ¡Completada!</b></span>'
         elif self.countin_remaining > 0.0:
             beat_num = max(1, min(self.countin_total_beats, self.countin_last_beat + 1))
-            self.info_lbl.set_markup(
-                f'<span size="14500" foreground="#fbbf24"><b>⏱ Cuenta atrás: {beat_num} / {self.countin_total_beats}</b></span>'
-            )
+            markup = f'<span size="14500" foreground="#fbbf24"><b>⏱ Cuenta atrás: {beat_num} / {self.countin_total_beats}</b></span>'
         elif self.mode == 'normal' and self.waiting_first_note:
-            self.info_lbl.set_markup(
-                '<span size="14000" foreground="#fbbf24"><b>🎹 Toca cualquier nota para empezar...</b></span>'
-            )
+            markup = '<span size="14000" foreground="#fbbf24"><b>🎹 Toca cualquier nota para empezar...</b></span>'
         elif self.mode == 'normal' and self.show_score_banner:
-            self.info_lbl.set_markup(
-                f'<span size="14500" foreground="#38bdf8"><b>🏆 Precisión: {self.final_score_pct:.1f}%</b> · {self.final_hits}/{self.final_total}</span>'
-            )
+            markup = f'<span size="14500" foreground="#38bdf8"><b>🏆 Precisión: {self.final_score_pct:.1f}%</b> · {self.final_hits}/{self.final_total}</span>'
         else:
-            self.info_lbl.set_markup(
-                f'<span size="13500">{self.current_time:.1f}s / {self.song.duration:.1f}s · {int(self.speed*100)}% · Racha: <b>{self.streak}</b></span>'
-            )
+            markup = f'<span size="13500">{self.current_time:.1f}s / {self.song.duration:.1f}s · {int(self.speed*100)}% · Racha: <b>{self.streak}</b></span>'
+
+        if markup != self._last_info_markup:
+            self._last_info_markup = markup
+            if not self.song:
+                self.info_lbl.set_text(markup)
+            else:
+                self.info_lbl.set_markup(markup)
 
     def _theme_col(self, key: str) -> Tuple[float, float, float]:
         return THEMES.get(self.theme_id, THEMES['eclipse'])[key]
@@ -2153,11 +2514,14 @@ class PianoPracticaApp(Gtk.Window):
                     cr.fill()
 
                 rounded_rect(cr, bx, y_top, bw, bar_h, 6.0)
-                grad = cairo.LinearGradient(bx, y_top, bx + bw, y_top)
-                grad.add_color_stop_rgba(0.0, r_c, g_c, b_c, alpha * 0.90)
-                grad.add_color_stop_rgba(0.5, min(1.0, r_c + 0.25), min(1.0, g_c + 0.25), min(1.0, b_c + 0.25), alpha * 0.65)
-                grad.add_color_stop_rgba(1.0, r_c * 0.85, g_c * 0.85, b_c * 0.85, alpha * 0.95)
-                cr.set_source(grad)
+                if activo:
+                    grad = cairo.LinearGradient(bx, y_top, bx + bw, y_top)
+                    grad.add_color_stop_rgba(0.0, r_c, g_c, b_c, alpha * 0.90)
+                    grad.add_color_stop_rgba(0.5, min(1.0, r_c + 0.25), min(1.0, g_c + 0.25), min(1.0, b_c + 0.25), alpha * 0.65)
+                    grad.add_color_stop_rgba(1.0, r_c * 0.85, g_c * 0.85, b_c * 0.85, alpha * 0.95)
+                    cr.set_source(grad)
+                else:
+                    cr.set_source_rgba(r_c, g_c, b_c, alpha * 0.85)
                 cr.fill_preserve()
 
                 if is_target and not already_hit:
@@ -2176,9 +2540,15 @@ class PianoPracticaApp(Gtk.Window):
                     if bar_h < 22:
                         font_sz = min(font_sz, bar_h * 0.65)
                     cr.set_font_size(font_sz)
-                    ext = cr.text_extents(label)
-                    tx = bx + (bw - ext.width) / 2.0
-                    ty = min(y_bottom - 4.0, y_top + bar_h / 2.0 + ext.height / 2.0)
+                    ekey = (label, int(round(font_sz * 2.0)))
+                    ew_eh = self._text_ext_cache.get(ekey)
+                    if ew_eh is None:
+                        ext = cr.text_extents(label)
+                        ew_eh = (ext.width, ext.height)
+                        if len(self._text_ext_cache) < 512:
+                            self._text_ext_cache[ekey] = ew_eh
+                    tx = bx + (bw - ew_eh[0]) / 2.0
+                    ty = min(y_bottom - 4.0, y_top + bar_h / 2.0 + ew_eh[1] / 2.0)
                     cr.set_source_rgba(0.0, 0.0, 0.0, 0.85)
                     cr.move_to(tx + 1.0, ty + 1.0)
                     cr.show_text(label)
@@ -3230,6 +3600,9 @@ class PianoPracticaApp(Gtk.Window):
 
         kv = event.keyval
         if kv == Gdk.KEY_Escape:
+            if hasattr(self, 'btn_opts') and self.btn_opts.get_active():
+                self.btn_opts.set_active(False)
+                return True
             if self.show_shortcuts_overlay:
                 self.show_shortcuts_overlay = False
                 self.canvas.queue_draw()
@@ -3540,9 +3913,13 @@ class PianoPracticaApp(Gtk.Window):
             auto_ramp=self.auto_ramp,
             speed_pct=int(round(self.speed * 100)),
             last_song_path=self.current_song_path or '',
+            sf2_path=self.sf2_path,
+            audio_volume=self.audio_volume,
+            reverb_pct=self.reverb_pct,
         )
 
     def al_cerrar(self, *_):
+        self._midi_poll_stop.set()
         self._volcar_errores_sesion()
         self._guardar_preferencias()
         self.detener_notas_salida()
