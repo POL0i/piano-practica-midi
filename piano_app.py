@@ -491,6 +491,9 @@ class PianoPracticaApp(Gtk.Window):
         if self.staff_style not in ('parchment', 'dark'):
             self.staff_style = 'parchment'
         self.roll_opacity: float = float(self.settings.get('roll_opacity', 1.0))
+        self.roll_lookahead: float = max(1.5, min(5.0, float(self.settings.get('roll_lookahead', 3.0))))
+        self.auto_fit_range: bool = bool(self.settings.get('auto_fit_range', False))
+        self._syncing_zoom_ui: bool = False
         self.spanish_names = bool(self.settings.get('spanish_names', False))
         saved_spd = max(25, min(120, int(self.settings.get('speed_pct', 100))))
         self.speed = saved_spd / 100.0
@@ -710,8 +713,10 @@ class PianoPracticaApp(Gtk.Window):
             | Gdk.EventMask.BUTTON_RELEASE_MASK
             | Gdk.EventMask.POINTER_MOTION_MASK
             | Gdk.EventMask.LEAVE_NOTIFY_MASK
+            | Gdk.EventMask.SCROLL_MASK
         )
         self.canvas.connect('draw', self.on_draw)
+        self.canvas.connect('scroll-event', self.on_canvas_scroll)
         self.canvas.connect('button-press-event', self.on_canvas_press)
         self.canvas.connect('motion-notify-event', self.on_canvas_motion)
         self.canvas.connect('button-release-event', self.on_canvas_release)
@@ -1265,6 +1270,29 @@ class PianoPracticaApp(Gtk.Window):
         sec_lect.pack_start(row_not, False, False, 0)
         tab_vis.pack_start(sec_lect, False, False, 0)
 
+        sec_zoom = self._crear_seccion_drawer('Zoom y encuadre')
+        row_lk = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        row_lk.pack_start(Gtk.Label(label='Caída (seg):'), False, False, 0)
+        self.scale_lookahead = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 1.5, 5.0, 0.25)
+        self.scale_lookahead.set_value(self.roll_lookahead)
+        self.scale_lookahead.set_digits(2)
+        self.scale_lookahead.set_value_pos(Gtk.PositionType.RIGHT)
+        self.scale_lookahead.set_tooltip_text(
+            'Menos segundos = notas más altas y legibles en pasajes rápidos (atajo: Ctrl + Rueda sobre el piano)'
+        )
+        self.scale_lookahead.connect('value-changed', self.on_lookahead_changed)
+        row_lk.pack_start(self.scale_lookahead, True, True, 0)
+        sec_zoom.pack_start(row_lk, False, False, 0)
+
+        self.chk_auto_fit = Gtk.CheckButton(label='🔭 Ajustar teclado al rango de la canción')
+        self.chk_auto_fit.set_tooltip_text(
+            'Muestra solo las octavas que usa la pieza actual para ensanchar teclas y nombres de notas'
+        )
+        self.chk_auto_fit.set_active(self.auto_fit_range)
+        self.chk_auto_fit.connect('toggled', self.on_auto_fit_toggled)
+        sec_zoom.pack_start(self.chk_auto_fit, False, False, 0)
+        tab_vis.pack_start(sec_zoom, False, False, 0)
+
         sec_lay = self._crear_seccion_drawer('Distribución de paneles')
         btn_reset_layout = Gtk.Button(label='↕ Restablecer tamaños de paneles')
         btn_reset_layout.set_tooltip_text('Restaura las alturas del Piano Roll, teclado y partitura, y el ancho de la biblioteca')
@@ -1420,6 +1448,101 @@ class PianoPracticaApp(Gtk.Window):
         self.audio_volume = int(round(scale.get_value()))
         self.pc_synth.set_volume(self.audio_volume / 100.0)
         self._guardar_preferencias()
+
+    def on_lookahead_changed(self, scale):
+        if self._syncing_zoom_ui:
+            return
+        self.roll_lookahead = max(1.5, min(5.0, round(scale.get_value(), 2)))
+        self.canvas.queue_draw()
+        self._guardar_preferencias()
+
+    def on_auto_fit_toggled(self, btn):
+        self.auto_fit_range = btn.get_active()
+        self._kb_cache = None
+        self._kb_cache_key = ()
+        self.canvas.queue_draw()
+        self._guardar_preferencias()
+        if self.auto_fit_range:
+            lo, hi = self._rango_visible()
+            self._show_toast(
+                f'🔭 Rango ajustado: {midi_to_name(lo, self.spanish_names)} – {midi_to_name(hi, self.spanish_names)}',
+                (0.35, 0.88, 1.0),
+            )
+        else:
+            self._show_toast('🎹 Teclado completo (61 teclas · C2 – C7)', (0.75, 0.82, 0.92))
+
+    def on_canvas_scroll(self, _widget, event):
+        if not (event.state & Gdk.ModifierType.CONTROL_MASK):
+            return False
+        step = 0.25
+        if event.direction == Gdk.ScrollDirection.UP:
+            delta = -step
+        elif event.direction == Gdk.ScrollDirection.DOWN:
+            delta = step
+        elif event.direction == Gdk.ScrollDirection.SMOOTH:
+            ok, _dx, dy = event.get_scroll_deltas()
+            if not ok or abs(dy) < 0.01:
+                return False
+            delta = step if dy > 0 else -step
+        else:
+            return False
+        new_val = max(1.5, min(5.0, round(self.roll_lookahead + delta, 2)))
+        if abs(new_val - self.roll_lookahead) < 0.001:
+            return True
+        self.roll_lookahead = new_val
+        if hasattr(self, 'scale_lookahead'):
+            self._syncing_zoom_ui = True
+            try:
+                self.scale_lookahead.set_value(new_val)
+            finally:
+                self._syncing_zoom_ui = False
+        self.canvas.queue_draw()
+        self._guardar_preferencias()
+        self._show_toast(f'🔍 Zoom Piano Roll: {new_val:.2f}s', (0.35, 0.88, 1.0))
+        return True
+
+    def _rango_visible(self) -> Tuple[int, int]:
+        """Devuelve (min_note, max_note) visibles según auto_fit_range (siempre acotado a teclas blancas)."""
+        if not self.auto_fit_range or not self.song or not self.song.notes:
+            return MIN_NOTE, MAX_NOTE
+        pitches = [n.pitch for n in self.song.notes if MIN_NOTE <= n.pitch <= MAX_NOTE]
+        if not pitches:
+            return MIN_NOTE, MAX_NOTE
+        lo = max(MIN_NOTE, (min(pitches) // 12) * 12)
+        hi = min(MAX_NOTE, ((max(pitches) // 12) + 1) * 12)
+        # Garantizar al menos 2 octavas completas (25 semitonos) para proporciones cómodas
+        while hi - lo < 24:
+            if hi + 12 <= MAX_NOTE:
+                hi += 12
+            elif lo - 12 >= MIN_NOTE:
+                lo -= 12
+            else:
+                break
+        if is_black(lo) and lo > MIN_NOTE:
+            lo -= 1
+        if is_black(hi) and hi < MAX_NOTE:
+            hi += 1
+        return lo, hi
+
+    def _draw_black_key_label(self, cr: cairo.Context, kx: float, kw: float, bottom_y: float, btxt: str, alpha: float):
+        """Dibuja la etiqueta de tecla negra con alto contraste y ajuste dinámico al ancho."""
+        cr.select_font_face('Sans', cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
+        font_sz = max(10.5, min(14.0, kw * 0.54))
+        cr.set_font_size(font_sz)
+        bext = cr.text_extents(btxt)
+        max_w = max(8.0, kw - 3.0)
+        if bext.width > max_w:
+            font_sz = max(8.5, font_sz * (max_w / max(1.0, bext.width)))
+            cr.set_font_size(font_sz)
+            bext = cr.text_extents(btxt)
+        tx = kx + (kw - bext.width) / 2.0 - bext.x_bearing
+        ty = bottom_y - 7.5
+        cr.set_source_rgba(0.0, 0.0, 0.0, 0.88)
+        cr.move_to(tx + 0.9, ty + 0.9)
+        cr.show_text(btxt)
+        cr.set_source_rgba(0.96, 0.98, 1.0, alpha)
+        cr.move_to(tx, ty)
+        cr.show_text(btxt)
 
     def on_reverb_changed(self, scale):
         self.reverb_pct = int(round(scale.get_value()))
@@ -2404,8 +2527,9 @@ class PianoPracticaApp(Gtk.Window):
         cr.rectangle(0, roll_h, w, piano_h)
         cr.fill()
 
-        white_notes = [n for n in range(MIN_NOTE, MAX_NOTE + 1) if not is_black(n)]
-        white_w = w / len(white_notes)
+        vis_min, vis_max = self._rango_visible()
+        white_notes = [n for n in range(vis_min, vis_max + 1) if not is_black(n)]
+        white_w = w / max(1, len(white_notes))
         self.key_rects.clear()
 
         x_map = {}
@@ -2416,7 +2540,7 @@ class PianoPracticaApp(Gtk.Window):
 
         black_w = white_w * 0.62
         black_h = piano_h * 0.62
-        for n in range(MIN_NOTE, MAX_NOTE + 1):
+        for n in range(vis_min, vis_max + 1):
             if is_black(n):
                 prev_x, _ = x_map.get(n - 1, (0, white_w))
                 bx = prev_x + white_w - black_w / 2.0
@@ -2431,7 +2555,7 @@ class PianoPracticaApp(Gtk.Window):
                 cr.line_to(x, roll_h)
                 cr.stroke()
 
-        lookahead = 3.0
+        lookahead = self.roll_lookahead
         px_per_sec = roll_h / lookahead
         t_view = self.visual_time
 
@@ -2532,29 +2656,60 @@ class PianoPracticaApp(Gtk.Window):
                     cr.set_line_width(1.6)
                 cr.stroke()
 
-                if activo and self.roll_opacity >= 0.35 and bw >= 10 and bar_h >= 16:
+                if activo and self.roll_opacity >= 0.35 and bw >= 8:
                     label = midi_to_name(n.pitch, self.spanish_names)
                     if already_hit:
                         label = f'✓{label}'
-                    font_sz = 14.5 if len(label) <= 2 else (12.0 if len(label) == 3 else 10.5)
-                    if bar_h < 22:
-                        font_sz = min(font_sz, bar_h * 0.65)
-                    cr.set_font_size(font_sz)
-                    ekey = (label, int(round(font_sz * 2.0)))
-                    ew_eh = self._text_ext_cache.get(ekey)
-                    if ew_eh is None:
-                        ext = cr.text_extents(label)
-                        ew_eh = (ext.width, ext.height)
-                        if len(self._text_ext_cache) < 512:
-                            self._text_ext_cache[ekey] = ew_eh
-                    tx = bx + (bw - ew_eh[0]) / 2.0
-                    ty = min(y_bottom - 4.0, y_top + bar_h / 2.0 + ew_eh[1] / 2.0)
-                    cr.set_source_rgba(0.0, 0.0, 0.0, 0.85)
-                    cr.move_to(tx + 1.0, ty + 1.0)
-                    cr.show_text(label)
-                    cr.set_source_rgba(1.0, 1.0, 1.0, 1.0)
-                    cr.move_to(tx, ty)
-                    cr.show_text(label)
+                    font_sz = 14.0 if len(label) <= 2 else (11.5 if len(label) == 3 else 10.0)
+                    if bar_h < 22.0:
+                        font_sz = min(font_sz, max(9.5, bar_h * 0.68))
+
+                    def _measure(txt_s: str, fsz: float) -> Tuple[float, float]:
+                        k = (txt_s, int(round(fsz * 2.0)))
+                        res = self._text_ext_cache.get(k)
+                        if res is None:
+                            cr.set_font_size(fsz)
+                            ext = cr.text_extents(txt_s)
+                            res = (ext.width, ext.height)
+                            if len(self._text_ext_cache) < 512:
+                                self._text_ext_cache[k] = res
+                        return res
+
+                    ew, eh = _measure(label, font_sz)
+                    max_txt_w = max(7.0, bw - 3.5)
+                    if bar_h >= 15.0:
+                        if ew > max_txt_w:
+                            font_sz = max(8.5, font_sz * (max_txt_w / max(1.0, ew)))
+                            ew, eh = _measure(label, font_sz)
+                        cr.set_font_size(font_sz)
+                        tx = bx + (bw - ew) / 2.0
+                        ty = min(y_bottom - 3.5, y_top + bar_h / 2.0 + eh / 2.0)
+                        cr.set_source_rgba(0.0, 0.0, 0.0, 0.88)
+                        cr.move_to(tx + 1.0, ty + 1.0)
+                        cr.show_text(label)
+                        cr.set_source_rgba(1.0, 1.0, 1.0, 1.0)
+                        cr.move_to(tx, ty)
+                        cr.show_text(label)
+                    else:
+                        # Nota muy corta/delgada (p. ej. semicorchea F5): píldora legible centrada
+                        pill_fsz = max(9.0, min(10.5, font_sz))
+                        ew, eh = _measure(label, pill_fsz)
+                        pill_w = max(bw, ew + 7.0)
+                        pill_h = max(14.5, eh + 5.0)
+                        px_c = bx + (bw - pill_w) / 2.0
+                        py_c = y_top + (bar_h - pill_h) / 2.0
+                        rounded_rect(cr, px_c, py_c, pill_w, pill_h, 4.0)
+                        cr.set_source_rgba(0.05, 0.08, 0.14, 0.90 * self.roll_opacity)
+                        cr.fill_preserve()
+                        cr.set_source_rgba(r_c, g_c, b_c, 0.95 * self.roll_opacity)
+                        cr.set_line_width(1.1)
+                        cr.stroke()
+                        cr.set_font_size(pill_fsz)
+                        tx = px_c + (pill_w - ew) / 2.0
+                        ty = py_c + (pill_h + eh) / 2.0 - 0.5
+                        cr.set_source_rgba(1.0, 1.0, 1.0, self.roll_opacity)
+                        cr.move_to(tx, ty)
+                        cr.show_text(label)
 
         self._draw_concert_hud(cr, w, roll_h)
 
@@ -2599,7 +2754,7 @@ class PianoPracticaApp(Gtk.Window):
         # Teclado 3D cacheado en ImageSurface (reposo) + redibujado solo de teclas activas
         felt_h = 5.0
         key_top_y = roll_h + felt_h
-        kb_key = (self.theme_id, int(w), int(piano_h), self.spanish_names)
+        kb_key = (self.theme_id, int(w), int(piano_h), self.spanish_names, vis_min, vis_max)
         if self._kb_cache is None or self._kb_cache_key != kb_key:
             ksurf = cairo.ImageSurface(cairo.FORMAT_ARGB32, max(1, int(w)), max(1, int(piano_h)))
             kcr = cairo.Context(ksurf)
@@ -2637,7 +2792,8 @@ class PianoPracticaApp(Gtk.Window):
                 kcr.fill()
                 kcr.set_source_rgb(0.08, 0.09, 0.12 if n % 12 == 0 else 0.36)
                 kcr.select_font_face('Sans', cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
-                kcr.set_font_size(12.0 if n % 12 == 0 else 11.0)
+                w_fsz = max(10.5, min(14.0, kw * 0.36))
+                kcr.set_font_size(w_fsz + 0.8 if n % 12 == 0 else w_fsz)
                 txt = midi_to_name(n, self.spanish_names)
                 ext = kcr.text_extents(txt)
                 kcr.move_to(kx + (kw - ext.width) / 2.0, felt_h + kh_vis - 10.0)
@@ -2650,7 +2806,7 @@ class PianoPracticaApp(Gtk.Window):
             kcr.rectangle(0, felt_h, w, 9.0)
             kcr.fill()
 
-            for n in range(MIN_NOTE, MAX_NOTE + 1):
+            for n in range(vis_min, vis_max + 1):
                 if not is_black(n):
                     continue
                 kx, _, kw, kh = self.key_rects[n]
@@ -2673,12 +2829,7 @@ class PianoPracticaApp(Gtk.Window):
                 rounded_rect(kcr, kx + 2.2, felt_h + 2.0, max(2.0, kw - 4.4), max(4.0, kh_vis - 14.0), 2.0)
                 kcr.fill()
                 btxt = midi_to_name(n, self.spanish_names)[:-1]
-                kcr.select_font_face('Sans', cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
-                kcr.set_font_size(9.5)
-                bext = kcr.text_extents(btxt)
-                kcr.set_source_rgba(1.0, 1.0, 1.0, 0.55)
-                kcr.move_to(kx + (kw - bext.width) / 2.0, felt_h + kh_vis - 8.0)
-                kcr.show_text(btxt)
+                self._draw_black_key_label(kcr, kx, kw, felt_h + kh_vis, btxt, 0.90)
 
             self._kb_cache = ksurf
             self._kb_cache_key = kb_key
@@ -2736,16 +2887,16 @@ class PianoPracticaApp(Gtk.Window):
 
             cr.set_source_rgb(0.08, 0.09, 0.12)
             cr.select_font_face('Sans', cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
-            cr.set_font_size(12.0)
+            cr.set_font_size(max(11.0, min(14.5, kw * 0.37)))
             txt = midi_to_name(n, self.spanish_names)
             ext = cr.text_extents(txt)
             cr.move_to(kx + (kw - ext.width) / 2.0, key_top_y + kh_vis - 10 + (1.5 if pressed else 0.0))
             cr.show_text(txt)
 
             # Marcar teclas negras adyacentes para preservar el orden Z sobre esta tecla blanca
-            if n - 1 >= MIN_NOTE and is_black(n - 1):
+            if n - 1 >= vis_min and is_black(n - 1) and (n - 1) in self.key_rects:
                 dirty_blacks.add(n - 1)
-            if n + 1 <= MAX_NOTE and is_black(n + 1):
+            if n + 1 <= vis_max and is_black(n + 1) and (n + 1) in self.key_rects:
                 dirty_blacks.add(n + 1)
 
         for n in dirty_blacks:
@@ -2793,12 +2944,10 @@ class PianoPracticaApp(Gtk.Window):
                 cr.fill()
 
             btxt = midi_to_name(n, self.spanish_names)[:-1]
-            cr.select_font_face('Sans', cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
-            cr.set_font_size(9.5)
-            bext = cr.text_extents(btxt)
-            cr.set_source_rgba(1.0, 1.0, 1.0, 0.92 if n in target_notes or pressed else 0.55)
-            cr.move_to(kx + (kw - bext.width) / 2.0, key_top_y + kh_vis - 8 + (1.0 if pressed else 0.0))
-            cr.show_text(btxt)
+            self._draw_black_key_label(
+                cr, kx, kw, key_top_y + kh_vis + (1.0 if pressed else 0.0), btxt,
+                1.0 if (n in target_notes or pressed) else 0.90,
+            )
 
         # Reflejo luminoso sutil sobre el fieltro al pulsar teclas
         for kn, kcol in self.pressed_notes.items():
@@ -3404,16 +3553,12 @@ class PianoPracticaApp(Gtk.Window):
         return False
 
     def _nota_en_punto(self, x: float, y: float) -> Optional[int]:
-        for n in range(MIN_NOTE, MAX_NOTE + 1):
-            if is_black(n):
-                kx, ky, kw, kh = self.key_rects[n]
-                if kx <= x <= kx + kw and ky <= y <= ky + kh:
-                    return n
-        for n in range(MIN_NOTE, MAX_NOTE + 1):
-            if not is_black(n):
-                kx, ky, kw, kh = self.key_rects[n]
-                if kx <= x <= kx + kw and ky <= y <= ky + kh:
-                    return n
+        for n, (kx, ky, kw, kh) in self.key_rects.items():
+            if is_black(n) and kx <= x <= kx + kw and ky <= y <= ky + kh:
+                return n
+        for n, (kx, ky, kw, kh) in self.key_rects.items():
+            if not is_black(n) and kx <= x <= kx + kw and ky <= y <= ky + kh:
+                return n
         return None
 
     def _on_lib_paned_allocate(self, paned, alloc):
@@ -3916,6 +4061,8 @@ class PianoPracticaApp(Gtk.Window):
             sf2_path=self.sf2_path,
             audio_volume=self.audio_volume,
             reverb_pct=self.reverb_pct,
+            roll_lookahead=self.roll_lookahead,
+            auto_fit_range=self.auto_fit_range,
         )
 
     def al_cerrar(self, *_):

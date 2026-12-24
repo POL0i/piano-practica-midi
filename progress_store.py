@@ -28,6 +28,8 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
     'sf2_path': '',
     'audio_volume': 100,
     'reverb_pct': 28,
+    'roll_lookahead': 3.0,
+    'auto_fit_range': False,
 }
 
 
