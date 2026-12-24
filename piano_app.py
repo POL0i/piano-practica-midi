@@ -28,6 +28,36 @@ COL_LEFT = (1.00, 0.14, 0.24)    # Rojo neón (Mano Izquierda)
 COL_RIGHT = (0.00, 0.88, 1.00)   # Cian eléctrico (Mano Derecha)
 COL_HIT = (1.00, 0.82, 0.25)     # Dorado acierto
 
+THEMES = {
+    'eclipse': {
+        'label': 'Eclipse',
+        'left': (0.30, 0.92, 0.96),      # Cian hielo (MI, estilo domos.jpg)
+        'right': (1.00, 0.84, 0.32),     # Dorado solar (MD, estilo domos.jpg)
+        'hit': (1.00, 0.96, 0.78),
+        'ivory': True,
+        'laser_line': False,
+        'felt': (0.45, 0.06, 0.10),
+    },
+    'neon': {
+        'label': 'Neón',
+        'left': COL_LEFT,
+        'right': COL_RIGHT,
+        'hit': COL_HIT,
+        'ivory': False,
+        'laser_line': True,
+        'felt': (0.36, 0.05, 0.10),
+    },
+    'estudio': {
+        'label': 'Estudio',
+        'left': (0.94, 0.42, 0.46),
+        'right': (0.35, 0.76, 0.98),
+        'hit': (0.98, 0.84, 0.36),
+        'ivory': True,
+        'laser_line': False,
+        'felt': (0.32, 0.06, 0.09),
+    },
+}
+
 
 def is_black(note: int) -> bool:
     return (note % 12) in BLACK_OFFSETS
@@ -320,6 +350,10 @@ class PianoPracticaApp(Gtk.Window):
         self._timeline_drag_mode: Optional[str] = None
         self._timeline_select_anchor_bar: int = 1
         self._syncing_loop_spins: bool = False
+        self.theme_id: str = 'eclipse'
+        self.show_concert_hud: bool = True
+        self._bg_cache: Optional[cairo.ImageSurface] = None
+        self._bg_cache_key: Tuple[str, int, int] = ('', 0, 0)
 
         self._construir_ui()
         self.refrescar_midi()
@@ -453,6 +487,32 @@ class PianoPracticaApp(Gtk.Window):
         self.chk_pc_audio.connect('toggled', self.on_pc_audio_toggled)
         row_not.pack_end(self.chk_pc_audio, False, False, 0)
         pop_box.pack_start(row_not, False, False, 0)
+
+        # Selector de Tema visual + HUD Concierto
+        row_theme = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        row_theme.pack_start(Gtk.Label(label='Tema:'), False, False, 0)
+        theme_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=2)
+        theme_box.set_name('seg_box')
+        self.theme_btns: Dict[str, Gtk.RadioButton] = {}
+        prev_t = None
+        for tid in ('eclipse', 'neon', 'estudio'):
+            rb = Gtk.RadioButton.new_with_label_from_widget(prev_t, THEMES[tid]['label'])
+            rb.set_mode(False)
+            rb.set_name('seg_btn')
+            if prev_t is None:
+                prev_t = rb
+            if tid == self.theme_id:
+                rb.set_active(True)
+            rb.connect('toggled', self.on_theme_btn_toggled, tid)
+            theme_box.pack_start(rb, False, False, 0)
+            self.theme_btns[tid] = rb
+        row_theme.pack_start(theme_box, False, False, 0)
+        pop_box.pack_start(row_theme, False, False, 0)
+
+        self.chk_hud = Gtk.CheckButton(label='✨ Mostrar HUD concierto (título y compases)')
+        self.chk_hud.set_active(self.show_concert_hud)
+        self.chk_hud.connect('toggled', self.on_hud_toggled)
+        pop_box.pack_start(self.chk_hud, False, False, 0)
 
         row_midi = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         self.midi_lbl = Gtk.Label()
@@ -862,7 +922,7 @@ class PianoPracticaApp(Gtk.Window):
         self.hit_effects.append(HitEffect(x=kx + kw / 2.0, y=ky, w=kw, color=color, sparks=sparks))
 
     def _procesar_nota_pulsada(self, pitch: int):
-        col_default = COL_RIGHT if pitch >= 60 else COL_LEFT
+        col_default = self._theme_col('right') if pitch >= 60 else self._theme_col('left')
         self.pressed_notes[pitch] = col_default
         if not self.song or not self.playing:
             return
@@ -876,7 +936,7 @@ class PianoPracticaApp(Gtk.Window):
             if pitch in req:
                 self.step_satisfied_notes.add(pitch)
                 hand = next((h for n, h in zip(paso.notes, paso.hands) if n == pitch), 'right')
-                col = COL_LEFT if hand == 'left' else COL_RIGHT
+                col = self._theme_col('left') if hand == 'left' else self._theme_col('right')
                 self.pressed_notes[pitch] = col
                 self._spawn_hit_effect(pitch, col)
             else:
@@ -892,7 +952,7 @@ class PianoPracticaApp(Gtk.Window):
                     self.normal_hit_notes.add(idx)
                     self.streak += 1
                     self.normal_max_streak = max(self.normal_max_streak, self.streak)
-                    col = COL_LEFT if n.hand == 'left' else COL_RIGHT
+                    col = self._theme_col('left') if n.hand == 'left' else self._theme_col('right')
                     self.pressed_notes[pitch] = col
                     self._spawn_hit_effect(pitch, col)
                     matched = True
@@ -1062,7 +1122,7 @@ class PianoPracticaApp(Gtk.Window):
                                     self.pc_synth.note_on(n.pitch, n.velocity)
                         if prev_t <= n.start < self.current_time:
                             if self.hand_filter == 'both' or n.hand == self.hand_filter:
-                                col = COL_LEFT if n.hand == 'left' else COL_RIGHT
+                                col = self._theme_col('left') if n.hand == 'left' else self._theme_col('right')
                                 self.pressed_notes[n.pitch] = col
                                 self._spawn_hit_effect(n.pitch, col)
                         if prev_t <= n.end < self.current_time:
@@ -1143,16 +1203,253 @@ class PianoPracticaApp(Gtk.Window):
                 f'<span size="13500">{self.current_time:.1f}s / {self.song.duration:.1f}s · {int(self.speed*100)}% · Racha: <b>{self.streak}</b></span>'
             )
 
+    def _theme_col(self, key: str) -> Tuple[float, float, float]:
+        return THEMES.get(self.theme_id, THEMES['eclipse'])[key]
+
+    def on_theme_btn_toggled(self, btn, theme_id: str):
+        if not btn.get_active():
+            return
+        self.theme_id = theme_id
+        self._bg_cache = None
+        self._bg_cache_key = ('', 0, 0)
+        self.canvas.queue_draw()
+        self.timeline.queue_draw()
+
+    def on_hud_toggled(self, chk):
+        self.show_concert_hud = chk.get_active()
+        self.canvas.queue_draw()
+
+    def _ensure_bg_cache(self, w: int, roll_h: int) -> cairo.ImageSurface:
+        key = (self.theme_id, w, roll_h)
+        if self._bg_cache is not None and self._bg_cache_key == key:
+            return self._bg_cache
+
+        surf = cairo.ImageSurface(cairo.FORMAT_ARGB32, max(1, w), max(1, roll_h))
+        cr = cairo.Context(surf)
+
+        if self.theme_id == 'eclipse':
+            # Cielo nocturno con brillo cálido en el horizonte
+            sky = cairo.LinearGradient(0, 0, 0, roll_h)
+            sky.add_color_stop_rgb(0.00, 0.020, 0.038, 0.082)
+            sky.add_color_stop_rgb(0.42, 0.055, 0.090, 0.155)
+            sky.add_color_stop_rgb(0.74, 0.135, 0.145, 0.185)
+            sky.add_color_stop_rgb(1.00, 0.205, 0.155, 0.125)
+            cr.set_source(sky)
+            cr.rectangle(0, 0, w, roll_h)
+            cr.fill()
+
+            # Estrellas deterministas
+            rng = random.Random(2026)
+            for _ in range(110):
+                sx = rng.uniform(0, w)
+                sy = rng.uniform(0, roll_h * 0.68)
+                sr = rng.uniform(0.55, 1.55)
+                sa = rng.uniform(0.18, 0.72) * (1.0 - (sy / max(1.0, roll_h * 0.75)))
+                cr.set_source_rgba(0.92, 0.96, 1.0, max(0.05, sa))
+                cr.arc(sx, sy, sr, 0, 2 * math.pi)
+                cr.fill()
+
+            # Eclipse solar central
+            cx = w * 0.50
+            cy = roll_h * 0.34
+            er = max(26.0, min(w * 0.075, roll_h * 0.23))
+
+            outer = cairo.RadialGradient(cx, cy, er * 0.75, cx, cy, er * 3.6)
+            outer.add_color_stop_rgba(0.00, 1.00, 0.78, 0.32, 0.62)
+            outer.add_color_stop_rgba(0.28, 0.98, 0.58, 0.18, 0.30)
+            outer.add_color_stop_rgba(0.65, 0.85, 0.40, 0.12, 0.08)
+            outer.add_color_stop_rgba(1.00, 0.00, 0.00, 0.00, 0.00)
+            cr.set_source(outer)
+            cr.arc(cx, cy, er * 3.6, 0, 2 * math.pi)
+            cr.fill()
+
+            # Corona brillante desplazada levemente a la derecha
+            flare_x = cx + er * 0.13
+            corona = cairo.RadialGradient(flare_x, cy, er * 0.72, flare_x, cy, er * 1.48)
+            corona.add_color_stop_rgba(0.00, 1.00, 0.98, 0.86, 0.95)
+            corona.add_color_stop_rgba(0.55, 1.00, 0.82, 0.34, 0.88)
+            corona.add_color_stop_rgba(1.00, 1.00, 0.60, 0.15, 0.00)
+            cr.set_source(corona)
+            cr.arc(flare_x, cy, er * 1.48, 0, 2 * math.pi)
+            cr.fill()
+
+            # Disco oscuro de la luna
+            cr.set_source_rgb(0.022, 0.025, 0.036)
+            cr.arc(cx, cy, er, 0, 2 * math.pi)
+            cr.fill()
+            cr.set_source_rgba(1.0, 0.90, 0.55, 0.45)
+            cr.set_line_width(1.4)
+            cr.arc(cx, cy, er + 0.5, -math.pi * 0.55, math.pi * 0.55)
+            cr.stroke()
+
+            # Cordillera lejana con cumbres nevadas
+            def draw_ridge(seed: int, base_y: float, amp: float, steps: int, fill_top, fill_bot, snow: bool = False):
+                rr = random.Random(seed)
+                pts = []
+                for i in range(steps + 1):
+                    px = (i / float(steps)) * w
+                    dist_c = abs((px / max(1.0, w)) - 0.5) * 2.0
+                    valley = 0.45 + 0.55 * (dist_c ** 1.15)
+                    n1 = math.sin(i * 0.72 + seed) * 0.45 + math.sin(i * 1.9 + seed * 2) * 0.35
+                    jitter = rr.uniform(-0.22, 0.28)
+                    py = base_y - max(0.0, (0.55 + n1 + jitter)) * amp * valley
+                    pts.append((px, min(roll_h, max(roll_h * 0.25, py))))
+
+                cr.new_path()
+                cr.move_to(0, roll_h)
+                for px, py in pts:
+                    cr.line_to(px, py)
+                cr.line_to(w, roll_h)
+                cr.close_path()
+                mg = cairo.LinearGradient(0, base_y - amp, 0, roll_h)
+                mg.add_color_stop_rgb(0.0, *fill_top)
+                mg.add_color_stop_rgb(1.0, *fill_bot)
+                cr.set_source(mg)
+                cr.fill()
+
+                if snow:
+                    cr.set_source_rgba(0.86, 0.91, 0.97, 0.32)
+                    for i in range(1, len(pts) - 1):
+                        px, py = pts[i]
+                        if py < pts[i - 1][1] and py < pts[i + 1][1]:
+                            lx = (px + pts[i - 1][0]) * 0.5
+                            ly = (py + pts[i - 1][1]) * 0.5 + 6.0
+                            rx = (px + pts[i + 1][0]) * 0.5
+                            ry = (py + pts[i + 1][1]) * 0.5 + 8.0
+                            cr.new_path()
+                            cr.move_to(px, py)
+                            cr.line_to(lx, ly)
+                            cr.line_to(px, py + 14.0)
+                            cr.line_to(rx, ry)
+                            cr.close_path()
+                            cr.fill()
+
+            draw_ridge(11, roll_h * 0.80, roll_h * 0.30, 34, (0.28, 0.35, 0.46), (0.11, 0.15, 0.23), snow=True)
+            draw_ridge(23, roll_h * 0.88, roll_h * 0.20, 28, (0.11, 0.15, 0.24), (0.05, 0.08, 0.13), snow=False)
+            draw_ridge(37, roll_h * 0.96, roll_h * 0.11, 48, (0.04, 0.06, 0.10), (0.02, 0.03, 0.05), snow=False)
+
+            # Viñeta sutil superior para legibilidad del HUD
+            vig = cairo.LinearGradient(0, 0, 0, roll_h * 0.32)
+            vig.add_color_stop_rgba(0.0, 0.01, 0.02, 0.05, 0.55)
+            vig.add_color_stop_rgba(1.0, 0.01, 0.02, 0.05, 0.00)
+            cr.set_source(vig)
+            cr.rectangle(0, 0, w, roll_h * 0.32)
+            cr.fill()
+
+        elif self.theme_id == 'neon':
+            bg = cairo.LinearGradient(0, 0, 0, roll_h)
+            bg.add_color_stop_rgb(0.0, 0.012, 0.018, 0.032)
+            bg.add_color_stop_rgb(1.0, 0.025, 0.042, 0.075)
+            cr.set_source(bg)
+            cr.rectangle(0, 0, w, roll_h)
+            cr.fill()
+        else:
+            bg = cairo.LinearGradient(0, 0, 0, roll_h)
+            bg.add_color_stop_rgb(0.0, 0.045, 0.060, 0.090)
+            bg.add_color_stop_rgb(1.0, 0.068, 0.088, 0.125)
+            cr.set_source(bg)
+            cr.rectangle(0, 0, w, roll_h)
+            cr.fill()
+
+        self._bg_cache = surf
+        self._bg_cache_key = key
+        return surf
+
+    def _draw_concert_hud(self, cr: cairo.Context, w: float, roll_h: float):
+        if not self.show_concert_hud or not self.song or roll_h < 150:
+            return
+        c = self.song
+        pad_x = 24.0
+        top_y = 26.0
+
+        # Esquina superior izquierda: Tempo/Compás + Título Serif + Tonalidad
+        sub_top = f'♩ {c.bpm:.0f} BPM  ·  {c.time_sig_num}/{c.time_sig_den}'
+        if self.speed != 1.0:
+            sub_top += f'  ·  {int(self.speed * 100)}%'
+        cr.select_font_face('Sans', cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
+        cr.set_font_size(10.5)
+        cr.set_source_rgba(0.84, 0.88, 0.94, 0.72)
+        cr.move_to(pad_x, top_y)
+        cr.show_text(sub_top.upper())
+
+        titulo = Path(self.current_song_path).stem.replace('_', ' ') if self.current_song_path else c.title
+        if len(titulo) > 32:
+            titulo = titulo[:30] + '…'
+        cr.select_font_face('Serif', cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_NORMAL)
+        cr.set_font_size(25.0)
+        cr.set_source_rgba(0.0, 0.0, 0.0, 0.65)
+        cr.move_to(pad_x + 1.5, top_y + 29.5)
+        cr.show_text(titulo.upper())
+        cr.set_source_rgba(0.97, 0.96, 0.93, 0.96)
+        cr.move_to(pad_x, top_y + 28.0)
+        cr.show_text(titulo.upper())
+
+        sub_bot = f'Tonalidad {c.key_signature}  ·  Nivel {c.difficulty}' if c.key_signature else f'Nivel {c.difficulty}  ·  61 teclas (C2–C7)'
+        cr.select_font_face('Serif', cairo.FONT_SLANT_ITALIC, cairo.FONT_WEIGHT_NORMAL)
+        cr.set_font_size(13.5)
+        cr.set_source_rgba(0.82, 0.87, 0.94, 0.84)
+        cr.move_to(pad_x, top_y + 48.0)
+        cr.show_text(sub_bot)
+
+        # Esquina superior derecha: Compases + Sección/Modo
+        m_cur = self._time_to_measure(self.visual_time)
+        if self.loop_enabled:
+            m_label = f'BUCLE COMPASES  {self.loop_start_bar} – {self.loop_end_bar}'
+        else:
+            blk_start = ((m_cur - 1) // 4) * 4 + 1
+            blk_end = min(c.total_measures, blk_start + 3)
+            m_label = f'COMPASES  {blk_start} – {blk_end}  /  {c.total_measures}'
+
+        sec_name = ''
+        for sec in c.sections:
+            if sec.time <= self.visual_time + 0.05:
+                sec_name = sec.name
+            else:
+                break
+        if not sec_name:
+            sec_name = {'practica': 'Modo Práctica', 'normal': 'Modo Normal', 'demo': 'Modo Demo'}.get(self.mode, 'Práctica')
+
+        hand_lbl = {'both': 'Ambas manos', 'left': 'Mano Izquierda', 'right': 'Mano Derecha'}.get(self.hand_filter, '')
+
+        cr.select_font_face('Sans', cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
+        cr.set_font_size(10.5)
+        e_m = cr.text_extents(m_label)
+        cr.set_source_rgba(0.98, 0.84, 0.42, 0.88) if self.loop_enabled else cr.set_source_rgba(0.84, 0.88, 0.94, 0.72)
+        cr.move_to(w - pad_x - e_m.width, top_y)
+        cr.show_text(m_label)
+
+        cr.select_font_face('Serif', cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_NORMAL)
+        cr.set_font_size(22.0)
+        e_s = cr.text_extents(sec_name)
+        cr.set_source_rgba(0.0, 0.0, 0.0, 0.65)
+        cr.move_to(w - pad_x - e_s.width + 1.5, top_y + 27.5)
+        cr.show_text(sec_name)
+        cr.set_source_rgba(0.97, 0.96, 0.93, 0.95)
+        cr.move_to(w - pad_x - e_s.width, top_y + 26.0)
+        cr.show_text(sec_name)
+
+        cr.select_font_face('Serif', cairo.FONT_SLANT_ITALIC, cairo.FONT_WEIGHT_NORMAL)
+        cr.set_font_size(13.0)
+        e_h = cr.text_extents(hand_lbl)
+        cr.set_source_rgba(0.82, 0.87, 0.94, 0.80)
+        cr.move_to(w - pad_x - e_h.width, top_y + 46.0)
+        cr.show_text(hand_lbl)
+
     def on_draw(self, widget, cr: cairo.Context):
         w = widget.get_allocated_width()
         h = widget.get_allocated_height()
 
-        cr.set_source_rgb(0.015, 0.020, 0.030)
-        cr.rectangle(0, 0, w, h)
-        cr.fill()
+        piano_h = max(140, int(h * 0.25))
+        roll_h = max(1, h - piano_h)
+        theme = THEMES.get(self.theme_id, THEMES['eclipse'])
 
-        piano_h = max(135, int(h * 0.25))
-        roll_h = h - piano_h
+        bg_surf = self._ensure_bg_cache(w, roll_h)
+        cr.set_source_surface(bg_surf, 0, 0)
+        cr.paint()
+
+        cr.set_source_rgb(0.03, 0.035, 0.045)
+        cr.rectangle(0, roll_h, w, piano_h)
+        cr.fill()
 
         white_notes = [n for n in range(MIN_NOTE, MAX_NOTE + 1) if not is_black(n)]
         white_w = w / len(white_notes)
@@ -1249,7 +1546,7 @@ class PianoPracticaApp(Gtk.Window):
                 )
                 already_hit = is_target and (n.pitch in self.step_satisfied_notes)
 
-                r_c, g_c, b_c = COL_HIT if already_hit else (COL_LEFT if n.hand == 'left' else COL_RIGHT)
+                r_c, g_c, b_c = theme['hit'] if already_hit else (theme['left'] if n.hand == 'left' else theme['right'])
                 alpha = 0.92 if activo else 0.16
 
                 if activo:
@@ -1291,33 +1588,36 @@ class PianoPracticaApp(Gtk.Window):
                     cr.move_to(tx, ty)
                     cr.show_text(label)
 
-        edge = cairo.LinearGradient(0, roll_h - 14, 0, roll_h)
-        edge.add_color_stop_rgba(0.0, 0.0, 0.65, 1.0, 0.0)
-        edge.add_color_stop_rgba(1.0, 0.15, 0.75, 1.0, 0.45)
-        cr.set_source(edge)
-        cr.rectangle(0, roll_h - 14, w, 14)
-        cr.fill()
+        self._draw_concert_hud(cr, w, roll_h)
 
-        cr.set_source_rgba(0.45, 0.88, 1.0, 0.9)
-        cr.set_line_width(2.0)
-        cr.move_to(0, roll_h)
-        cr.line_to(w, roll_h)
-        cr.stroke()
+        if theme['laser_line']:
+            edge = cairo.LinearGradient(0, roll_h - 14, 0, roll_h)
+            edge.add_color_stop_rgba(0.0, 0.0, 0.65, 1.0, 0.0)
+            edge.add_color_stop_rgba(1.0, 0.15, 0.75, 1.0, 0.45)
+            cr.set_source(edge)
+            cr.rectangle(0, roll_h - 14, w, 14)
+            cr.fill()
+
+            cr.set_source_rgba(0.45, 0.88, 1.0, 0.9)
+            cr.set_line_width(2.0)
+            cr.move_to(0, roll_h)
+            cr.line_to(w, roll_h)
+            cr.stroke()
 
         for ef in self.hit_effects:
             p = ef.age / ef.duration
             inv = 1.0 - p
             r_c, g_c, b_c = ef.color
 
-            beam_h = 150.0 * (0.35 + 0.65 * p)
+            beam_h = 140.0 * (0.35 + 0.65 * p)
             beam = cairo.LinearGradient(ef.x, ef.y, ef.x, ef.y - beam_h)
-            beam.add_color_stop_rgba(0.0, r_c, g_c, b_c, inv * 0.60)
+            beam.add_color_stop_rgba(0.0, r_c, g_c, b_c, inv * 0.55)
             beam.add_color_stop_rgba(1.0, r_c, g_c, b_c, 0.0)
             cr.set_source(beam)
             cr.rectangle(ef.x - ef.w * 0.42, ef.y - beam_h, ef.w * 0.84, beam_h)
             cr.fill()
 
-            cr.set_source_rgba(1.0, 1.0, 1.0, inv * 0.90)
+            cr.set_source_rgba(1.0, 0.98, 0.90, inv * 0.90)
             cr.arc(ef.x, ef.y - 2, ef.w * 0.35 * inv, 0, 2 * math.pi)
             cr.fill()
 
@@ -1328,71 +1628,130 @@ class PianoPracticaApp(Gtk.Window):
                 cr.arc(sx, sy, sz * inv, 0, 2 * math.pi)
                 cr.fill()
 
+        # Franja superior de fieltro carmesí (estilo piano acústico)
+        felt_h = 5.0
+        fr, fg, fb = theme['felt']
+        fgrad = cairo.LinearGradient(0, roll_h, 0, roll_h + felt_h)
+        fgrad.add_color_stop_rgb(0.0, fr * 0.65, fg * 0.65, fb * 0.65)
+        fgrad.add_color_stop_rgb(0.55, fr, fg, fb)
+        fgrad.add_color_stop_rgb(1.0, fr * 0.45, fg * 0.45, fb * 0.45)
+        cr.set_source(fgrad)
+        cr.rectangle(0, roll_h, w, felt_h)
+        cr.fill()
+
+        # Teclas blancas 3D con bisel inferior y hundimiento al pulsar
+        key_top_y = roll_h + felt_h
         for n in white_notes:
             kx, ky, kw, kh = self.key_rects[n]
+            kh_vis = max(20.0, kh - felt_h)
+            pressed = n in self.pressed_notes
+            dy = 2.5 if pressed else 0.0
+
             if n in self.wrong_flash_notes:
                 cr.set_source_rgb(0.95, 0.25, 0.25)
-            elif n in self.pressed_notes:
+            elif pressed:
                 rc, gc, bc = self.pressed_notes[n]
-                kgrad = cairo.LinearGradient(kx, ky, kx, ky + kh)
-                kgrad.add_color_stop_rgb(0.0, rc, gc, bc)
-                kgrad.add_color_stop_rgb(1.0, min(1.0, rc + 0.35), min(1.0, gc + 0.35), min(1.0, bc + 0.35))
+                kgrad = cairo.LinearGradient(kx, key_top_y + dy, kx, key_top_y + kh_vis)
+                kgrad.add_color_stop_rgb(0.0, rc * 0.85, gc * 0.85, bc * 0.85)
+                kgrad.add_color_stop_rgb(0.45, min(1.0, rc + 0.22), min(1.0, gc + 0.22), min(1.0, bc + 0.22))
+                kgrad.add_color_stop_rgb(1.0, min(1.0, rc + 0.38), min(1.0, gc + 0.38), min(1.0, bc + 0.38))
                 cr.set_source(kgrad)
             elif n in target_notes and n in self.step_satisfied_notes:
-                cr.set_source_rgb(1.00, 0.82, 0.25)
+                cr.set_source_rgb(*theme['hit'])
             elif n in target_notes:
-                cr.set_source_rgb(0.55, 0.90, 1.00)
+                cr.set_source_rgb(0.68, 0.92, 1.00) if not theme['ivory'] else cr.set_source_rgb(1.00, 0.91, 0.62)
             else:
-                key_grad = cairo.LinearGradient(kx, ky, kx, ky + kh)
-                key_grad.add_color_stop_rgb(0.0, 0.88, 0.91, 0.95)
-                key_grad.add_color_stop_rgb(0.12, 0.97, 0.98, 1.00)
-                key_grad.add_color_stop_rgb(1.0, 0.84, 0.88, 0.92)
+                key_grad = cairo.LinearGradient(kx, key_top_y, kx, key_top_y + kh_vis)
+                if theme['ivory']:
+                    key_grad.add_color_stop_rgb(0.00, 0.84, 0.82, 0.78)
+                    key_grad.add_color_stop_rgb(0.08, 0.96, 0.94, 0.90)
+                    key_grad.add_color_stop_rgb(0.90, 0.91, 0.88, 0.83)
+                    key_grad.add_color_stop_rgb(1.00, 0.78, 0.75, 0.70)
+                else:
+                    key_grad.add_color_stop_rgb(0.00, 0.84, 0.88, 0.93)
+                    key_grad.add_color_stop_rgb(0.10, 0.97, 0.98, 1.00)
+                    key_grad.add_color_stop_rgb(0.92, 0.87, 0.90, 0.94)
+                    key_grad.add_color_stop_rgb(1.00, 0.76, 0.80, 0.86)
                 cr.set_source(key_grad)
-            rounded_rect(cr, kx + 0.5, ky, kw - 1.5, kh, 3.0)
+
+            rounded_rect(cr, kx + 0.6, key_top_y + dy, kw - 1.4, kh_vis - dy - (0.0 if pressed else 2.5), 3.0)
             cr.fill_preserve()
-            cr.set_source_rgb(0.08, 0.10, 0.14)
+            cr.set_source_rgb(0.10, 0.11, 0.14)
             cr.set_line_width(1.0)
             cr.stroke()
 
-            cr.set_source_rgb(0.06, 0.08, 0.12 if n in target_notes or n % 12 == 0 else 0.38)
+            if not pressed:
+                cr.set_source_rgba(0.0, 0.0, 0.0, 0.22)
+                cr.rectangle(kx + 1.0, key_top_y + kh_vis - 3.0, kw - 2.2, 3.0)
+                cr.fill()
+
+            cr.set_source_rgb(0.08, 0.09, 0.12 if n in target_notes or n % 12 == 0 else 0.36)
             cr.select_font_face('Sans', cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
-            cr.set_font_size(12.5 if n % 12 == 0 or n in target_notes else 11.5)
+            cr.set_font_size(12.0 if n % 12 == 0 or n in target_notes else 11.0)
             txt = midi_to_name(n, self.spanish_names)
             ext = cr.text_extents(txt)
-            cr.move_to(kx + (kw - ext.width) / 2.0, ky + kh - 10)
+            cr.move_to(kx + (kw - ext.width) / 2.0, key_top_y + kh_vis - 10 + (1.5 if pressed else 0.0))
             cr.show_text(txt)
 
+        # Sombra proyectada por el fieltro carmesí sobre las teclas
+        fshad = cairo.LinearGradient(0, key_top_y, 0, key_top_y + 9.0)
+        fshad.add_color_stop_rgba(0.0, 0.0, 0.0, 0.45)
+        fshad.add_color_stop_rgba(1.0, 0.0, 0.0, 0.00)
+        cr.set_source(fshad)
+        cr.rectangle(0, key_top_y, w, 9.0)
+        cr.fill()
+
+        # Teclas negras 3D con bisel superior y sombra proyectada
         for n in range(MIN_NOTE, MAX_NOTE + 1):
             if not is_black(n):
                 continue
             kx, ky, kw, kh = self.key_rects[n]
+            kh_vis = max(16.0, kh - felt_h)
+            pressed = n in self.pressed_notes
+            dy = 2.0 if pressed else 0.0
+
+            # Sombra proyectada sobre las teclas blancas
+            cr.set_source_rgba(0.0, 0.0, 0.0, 0.32 if not pressed else 0.16)
+            rounded_rect(cr, kx + 2.5, key_top_y + 3.0, kw, kh_vis + 2.0, 3.0)
+            cr.fill()
+
             if n in self.wrong_flash_notes:
                 cr.set_source_rgb(0.90, 0.18, 0.18)
-            elif n in self.pressed_notes:
+            elif pressed:
                 rc, gc, bc = self.pressed_notes[n]
-                cr.set_source_rgb(rc, gc, bc)
-            elif n in target_notes and n in self.step_satisfied_notes:
-                cr.set_source_rgb(0.98, 0.78, 0.20)
-            elif n in target_notes:
-                cr.set_source_rgb(0.18, 0.75, 0.96)
-            else:
-                bgrad = cairo.LinearGradient(kx, ky, kx, ky + kh)
-                bgrad.add_color_stop_rgb(0.0, 0.16, 0.18, 0.23)
-                bgrad.add_color_stop_rgb(0.85, 0.06, 0.07, 0.10)
-                bgrad.add_color_stop_rgb(1.0, 0.20, 0.22, 0.27)
+                bgrad = cairo.LinearGradient(kx, key_top_y + dy, kx, key_top_y + kh_vis)
+                bgrad.add_color_stop_rgb(0.0, rc * 0.75, gc * 0.75, bc * 0.75)
+                bgrad.add_color_stop_rgb(1.0, rc, gc, bc)
                 cr.set_source(bgrad)
-            rounded_rect(cr, kx, ky, kw, kh, 3.0)
+            elif n in target_notes and n in self.step_satisfied_notes:
+                cr.set_source_rgb(*theme['hit'])
+            elif n in target_notes:
+                cr.set_source_rgb(0.22, 0.78, 0.96) if not theme['ivory'] else cr.set_source_rgb(0.96, 0.78, 0.28)
+            else:
+                bgrad = cairo.LinearGradient(kx, key_top_y, kx, key_top_y + kh_vis)
+                bgrad.add_color_stop_rgb(0.00, 0.22, 0.24, 0.29)
+                bgrad.add_color_stop_rgb(0.78, 0.06, 0.07, 0.10)
+                bgrad.add_color_stop_rgb(0.92, 0.16, 0.18, 0.22)
+                bgrad.add_color_stop_rgb(1.00, 0.04, 0.05, 0.07)
+                cr.set_source(bgrad)
+            rounded_rect(cr, kx, key_top_y + dy, kw, kh_vis - dy, 3.0)
             cr.fill_preserve()
             cr.set_source_rgb(0.02, 0.03, 0.05)
             cr.set_line_width(1.0)
             cr.stroke()
 
+            # Bisel superior satinado
+            if not pressed and n not in self.wrong_flash_notes:
+                cr.set_source_rgba(1.0, 1.0, 1.0, 0.11)
+                rounded_rect(cr, kx + 2.2, key_top_y + 2.0, max(2.0, kw - 4.4), max(4.0, kh_vis - 14.0), 2.0)
+                cr.fill()
+
             btxt = midi_to_name(n, self.spanish_names)[:-1]
             cr.select_font_face('Sans', cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
             cr.set_font_size(9.5)
             bext = cr.text_extents(btxt)
-            cr.set_source_rgba(1.0, 1.0, 1.0, 0.90 if n in target_notes else 0.55)
-            cr.move_to(kx + (kw - bext.width) / 2.0, ky + kh - 8)
+            cr.set_source_rgba(1.0, 1.0, 1.0, 0.92 if n in target_notes or pressed else 0.55)
+            cr.move_to(kx + (kw - bext.width) / 2.0, key_top_y + kh_vis - 8 + (1.0 if pressed else 0.0))
             cr.show_text(btxt)
 
         # Banner de porcentaje final motivacional en Modo Normal
@@ -1550,10 +1909,10 @@ class PianoPracticaApp(Gtk.Window):
         for n in c.notes[::stride]:
             nx = pad_x + (n.start / c.duration) * uw
             if n.hand == 'left':
-                cr.set_source_rgba(*COL_LEFT, 0.28)
+                cr.set_source_rgba(*self._theme_col('left'), 0.30)
                 cr.rectangle(nx, bar_y + bar_h * 0.55, 2.0, bar_h * 0.35)
             else:
-                cr.set_source_rgba(*COL_RIGHT, 0.28)
+                cr.set_source_rgba(*self._theme_col('right'), 0.30)
                 cr.rectangle(nx, bar_y + bar_h * 0.12, 2.0, bar_h * 0.35)
             cr.fill()
 
@@ -1751,6 +2110,14 @@ class PianoPracticaApp(Gtk.Window):
             return True
         if kv == Gdk.KEY_3:
             self.mode_btns['demo'].set_active(True)
+            return True
+        if kv in (Gdk.KEY_t, Gdk.KEY_T):
+            orden = ('eclipse', 'neon', 'estudio')
+            nxt = orden[(orden.index(self.theme_id) + 1) % len(orden)]
+            self.theme_btns[nxt].set_active(True)
+            return True
+        if kv in (Gdk.KEY_h, Gdk.KEY_H):
+            self.chk_hud.set_active(not self.chk_hud.get_active())
             return True
         return False
 
