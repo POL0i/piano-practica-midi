@@ -2,7 +2,7 @@
 
 import subprocess
 import threading
-from typing import Dict
+from typing import Dict, List
 import numpy as np
 
 
@@ -11,10 +11,23 @@ class PianoSynthPC:
         self.sr = sample_rate
         self.block_size = block_size
         self.active: Dict[int, list] = {}  # pitch -> [phase, amp, released]
+        self.clicks: List[list] = []       # [samples_f32, offset]
         self.lock = threading.Lock()
         self.running = False
         self.proc = None
         self.thread = None
+        self._click_accent = self._build_click_wave(freq=1320.0, dur=0.020, amp=0.36)
+        self._click_beat = self._build_click_wave(freq=880.0, dur=0.017, amp=0.25)
+
+    def _build_click_wave(self, freq: float, dur: float, amp: float) -> np.ndarray:
+        n = max(1, int(self.sr * dur))
+        t = np.arange(n, dtype=np.float32) / self.sr
+        env = np.exp(-t * 185.0).astype(np.float32)
+        wave = (
+            0.75 * np.sin(2.0 * np.pi * freq * t)
+            + 0.25 * np.sin(2.0 * np.pi * (freq * 2.0) * t)
+        ).astype(np.float32)
+        return wave * env * amp
 
     def start(self):
         if self.running:
@@ -40,13 +53,23 @@ class PianoSynthPC:
             if pitch in self.active:
                 self.active[pitch][2] = True
 
+    def play_click(self, accent: bool = False):
+        """Dispara un clic seco de metrónomo (acento en tiempo 1 o pulso normal)."""
+        if not self.running:
+            self.start()
+        buf = self._click_accent if accent else self._click_beat
+        with self.lock:
+            self.clicks.append([buf, 0])
+
     def all_notes_off(self):
         with self.lock:
             self.active.clear()
 
     def stop(self):
         self.running = False
-        self.all_notes_off()
+        with self.lock:
+            self.active.clear()
+            self.clicks.clear()
         if self.proc is not None:
             try:
                 self.proc.stdin.close()
@@ -79,6 +102,19 @@ class PianoSynthPC:
                         to_del.append(pitch)
                 for p in to_del:
                     del self.active[p]
+
+                if self.clicks:
+                    rem_clicks = []
+                    for clk in self.clicks:
+                        buf, pos = clk
+                        take = min(self.block_size, len(buf) - pos)
+                        if take > 0:
+                            mix[:take] += buf[pos:pos + take]
+                            pos += take
+                        if pos < len(buf):
+                            clk[1] = pos
+                            rem_clicks.append(clk)
+                    self.clicks = rem_clicks
 
             mix = np.tanh(mix) * 24000.0
             pcm = mix.astype('<i2').tobytes()

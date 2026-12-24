@@ -15,6 +15,7 @@ import mido
 
 from midi_loader import CancionMIDI, cargar_midi, midi_to_name
 from pc_synth import PianoSynthPC
+from progress_store import ProgressStore
 from staff_renderer import draw_grand_staff
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -358,6 +359,21 @@ class PianoPracticaApp(Gtk.Window):
         self.roll_opacity: float = 1.0       # 1.0 | 0.4 | 0.0
         self._bg_cache: Optional[cairo.ImageSurface] = None
         self._bg_cache_key: Tuple[str, int, int] = ('', 0, 0)
+        self.progress = ProgressStore()
+        self.session_bar_errors: Dict[int, int] = {}
+        self._library_dirty: bool = False
+        self.ghost_hand: bool = True
+        self.auto_ramp: bool = False
+        self.metronome_enabled: bool = False
+        self.countin_remaining: float = 0.0
+        self.countin_beat_dur: float = 0.5
+        self.countin_total_beats: int = 4
+        self.countin_last_beat: int = -1
+        self._last_metro_beat: int = -1
+        self.timing_feedback: Optional[Tuple[str, Tuple[float, float, float], float]] = None
+        self.toast_msg: Optional[Tuple[str, Tuple[float, float, float], float]] = None
+        self.is_new_record: bool = False
+        self._ghost_note_timers: Dict[int, float] = {}
 
         self._construir_ui()
         self.refrescar_midi()
@@ -564,6 +580,27 @@ class PianoPracticaApp(Gtk.Window):
             op_box.pack_start(rb, False, False, 0)
         row_op.pack_start(op_box, False, False, 0)
         pop_box.pack_start(row_op, False, False, 0)
+
+        # Tutor Inteligente (Fase 4): metrónomo, mano fantasma, auto-aceleración y compases difíciles
+        self.chk_metronome = Gtk.CheckButton(label='⏱ Metrónomo y cuenta atrás (M)')
+        self.chk_metronome.set_active(self.metronome_enabled)
+        self.chk_metronome.connect('toggled', self.on_metronome_toggled)
+        pop_box.pack_start(self.chk_metronome, False, False, 0)
+
+        self.chk_ghost = Gtk.CheckButton(label='👻 Mano fantasma (acompañar la otra mano · F)')
+        self.chk_ghost.set_active(self.ghost_hand)
+        self.chk_ghost.connect('toggled', self.on_ghost_hand_toggled)
+        pop_box.pack_start(self.chk_ghost, False, False, 0)
+
+        self.chk_auto_ramp = Gtk.CheckButton(label='📈 Auto-acelerar bucle (+5% si ≥95%)')
+        self.chk_auto_ramp.set_active(self.auto_ramp)
+        self.chk_auto_ramp.connect('toggled', self.on_auto_ramp_toggled)
+        pop_box.pack_start(self.chk_auto_ramp, False, False, 0)
+
+        btn_hard_loop = Gtk.Button(label='🎯 Bucle en compases difíciles (D)')
+        btn_hard_loop.set_tooltip_text('Crea un bucle automático sobre los 3 compases con más fallos')
+        btn_hard_loop.connect('clicked', self.on_loop_hardest_bars)
+        pop_box.pack_start(btn_hard_loop, False, False, 0)
 
         row_midi = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         self.midi_lbl = Gtk.Label()
@@ -778,10 +815,12 @@ class PianoPracticaApp(Gtk.Window):
         midi_obj = self._obtener_midi_cacheado(str(path))
         mins = int(midi_obj.duration // 60)
         secs = int(midi_obj.duration % 60)
+        rec = self.progress.obtener_mejor(path.name)
+        rec_txt = f' · 🏆 {rec["best_pct"]:.0f}%' if rec else ''
         lbl_s = Gtk.Label(xalign=0)
         lbl_s.set_markup(
             f'<span foreground="{accent}" size="8800" weight="bold">'
-            f'{mins}:{secs:02d} · {midi_obj.total_measures} comp. · {GLib.markup_escape_text(midi_obj.difficulty)}</span>'
+            f'{mins}:{secs:02d} · {midi_obj.total_measures} comp. · {GLib.markup_escape_text(midi_obj.difficulty)}{rec_txt}</span>'
         )
         info.pack_start(lbl_s, False, False, 0)
 
@@ -812,11 +851,17 @@ class PianoPracticaApp(Gtk.Window):
             f'\n<span foreground="#f59e0b" size="9000">⚠ {c.out_of_range_count} notas fuera del rango 61 teclas (C2–C7)</span>'
             if c.out_of_range_count > 0 else ''
         )
+        rec = self.progress.obtener_mejor(p.name)
+        rec_line = (
+            f'\n<span foreground="#34d399" size="9500" weight="bold">'
+            f'🏆 Récord: {rec["best_pct"]:.1f}%  ·  Racha: {rec["best_streak"]}  ·  Vel: {rec["best_speed"]}%</span>'
+            if rec else ''
+        )
         self.prev_stats.set_markup(
             f'<span foreground="{accent}" size="10000" weight="bold">'
             f'⏱ {mins}:{secs:02d}  ·  ♩ {c.bpm:.0f} BPM  ·  {compas_txt}{key_txt}\n'
             f'{c.total_measures} compases  ·  Nivel: {GLib.markup_escape_text(c.difficulty)}\n'
-            f'🔴 MI: {mi} notas   ·   🔵 MD: {md} notas</span>{oor_txt}'
+            f'🔴 MI: {mi} notas   ·   🔵 MD: {md} notas</span>{rec_line}{oor_txt}'
         )
 
         if self._active_card_path and self._active_card_path in self._card_buttons:
@@ -877,8 +922,9 @@ class PianoPracticaApp(Gtk.Window):
 
     def on_toggle_library(self, btn):
         if btn.get_active():
-            if not self._card_buttons:
+            if not self._card_buttons or self._library_dirty:
                 self._poblar_biblioteca()
+                self._library_dirty = False
             if self.current_song_path and not self.preview_song_path:
                 self._mostrar_preview(self.current_song_path)
             self.stack.set_visible_child_name('biblioteca')
@@ -896,7 +942,51 @@ class PianoPracticaApp(Gtk.Window):
             return
         self.actualizar_info()
 
+    def _song_key(self, path: Optional[str] = None) -> str:
+        target = path or self.current_song_path
+        return Path(target).name if target else ''
+
+    def _volcar_errores_sesion(self):
+        if self.session_bar_errors and self.current_song_path:
+            self.progress.registrar_errores_sesion(self._song_key(), self.session_bar_errors)
+            self.session_bar_errors.clear()
+
+    def _show_toast(self, text: str, color: Tuple[float, float, float] = (0.22, 0.78, 1.00)):
+        self.toast_msg = (text, color, 0.0)
+
+    def _reproducir_nota_salida(self, pitch: int, velocity: int):
+        if self.midi_out is not None:
+            try:
+                self.midi_out.send(mido.Message('note_on', channel=0, note=pitch, velocity=velocity))
+                self.active_out_notes.add(pitch)
+            except Exception:
+                pass
+        if self.use_pc_audio or self.midi_out is None:
+            self.pc_synth.note_on(pitch, velocity)
+
+    def _detener_nota_salida(self, pitch: int):
+        if self.use_pc_audio or self.midi_out is None:
+            self.pc_synth.note_off(pitch)
+        if pitch in self.active_out_notes and self.midi_out is not None:
+            try:
+                self.midi_out.send(mido.Message('note_off', channel=0, note=pitch, velocity=0))
+                self.active_out_notes.discard(pitch)
+            except Exception:
+                pass
+
+    def _iniciar_cuenta_atras(self):
+        if not self.song:
+            return
+        bpm_eff = max(30.0, self.song.bpm * self.speed)
+        beats = max(1, int(round(self.song.beats_per_measure)))
+        self.countin_beat_dur = 60.0 / bpm_eff
+        self.countin_total_beats = beats
+        self.countin_remaining = beats * self.countin_beat_dur
+        self.countin_last_beat = -1
+        self._last_metro_beat = -1
+
     def cargar_archivo(self, path: str):
+        self._volcar_errores_sesion()
         self.detener_notas_salida()
         self.current_song_path = path
         self.song = self._obtener_midi_cacheado(path)
@@ -978,6 +1068,9 @@ class PianoPracticaApp(Gtk.Window):
         if not self.song or not self.playing:
             return
 
+        if self.countin_remaining > 0.0:
+            return
+
         if self.mode == 'normal' and self.waiting_first_note:
             self.waiting_first_note = False
 
@@ -992,6 +1085,8 @@ class PianoPracticaApp(Gtk.Window):
                 self._spawn_hit_effect(pitch, col)
             else:
                 self.wrong_flash_notes[pitch] = 0.25
+                m_err = paso.measure
+                self.session_bar_errors[m_err] = self.session_bar_errors.get(m_err, 0) + 1
         elif self.mode == 'normal':
             matched = False
             for idx, n in enumerate(self.song.notes):
@@ -1006,11 +1101,20 @@ class PianoPracticaApp(Gtk.Window):
                     col = self._theme_col('left') if n.hand == 'left' else self._theme_col('right')
                     self.pressed_notes[pitch] = col
                     self._spawn_hit_effect(pitch, col)
+                    delta_t = self.current_time - n.start
+                    if abs(delta_t) <= 0.075:
+                        self.timing_feedback = ('PERFECTO', (0.20, 0.94, 0.65), 0.0)
+                    elif delta_t < 0:
+                        self.timing_feedback = ('TEMPRANO', (0.98, 0.78, 0.20), 0.0)
+                    else:
+                        self.timing_feedback = ('TARDE', (1.00, 0.52, 0.32), 0.0)
                     matched = True
                     break
             if not matched:
                 self.streak = 0
                 self.wrong_flash_notes[pitch] = 0.20
+                m_err = self._time_to_measure(self.current_time)
+                self.session_bar_errors[m_err] = self.session_bar_errors.get(m_err, 0) + 1
 
     def leer_midi_entrante(self):
         if self.midi_in is None:
@@ -1065,6 +1169,10 @@ class PianoPracticaApp(Gtk.Window):
         self.playing = False
         self.waiting_first_note = False
         self.show_score_banner = False
+        self.is_new_record = False
+        self.countin_remaining = 0.0
+        self._last_metro_beat = -1
+        self.timing_feedback = None
         self.btn_play.set_label('▶ Iniciar')
         self.step_idx = 0
         self.current_time = 0.0
@@ -1091,6 +1199,7 @@ class PianoPracticaApp(Gtk.Window):
                 except Exception:
                     pass
         self.active_out_notes.clear()
+        self._ghost_note_timers.clear()
         self.pc_synth.all_notes_off()
 
     def on_frame(self):
@@ -1116,6 +1225,23 @@ class PianoPracticaApp(Gtk.Window):
             if self.wrong_flash_notes[p] <= 0:
                 del self.wrong_flash_notes[p]
 
+        if self.timing_feedback is not None:
+            tf_lbl, tf_col, tf_age = self.timing_feedback
+            tf_age += dt
+            self.timing_feedback = (tf_lbl, tf_col, tf_age) if tf_age < 0.75 else None
+
+        if self.toast_msg is not None:
+            tm_txt, tm_col, tm_age = self.toast_msg
+            tm_age += dt
+            self.toast_msg = (tm_txt, tm_col, tm_age) if tm_age < 2.4 else None
+
+        for gp in list(self._ghost_note_timers.keys()):
+            self._ghost_note_timers[gp] -= dt
+            if self._ghost_note_timers[gp] <= 0.0:
+                del self._ghost_note_timers[gp]
+                self._detener_nota_salida(gp)
+                self.pressed_notes.pop(gp, None)
+
         self.leer_midi_entrante()
 
         if self.song and self.mode == 'practica':
@@ -1126,24 +1252,52 @@ class PianoPracticaApp(Gtk.Window):
                 self.visual_time = self.current_time
 
         if self.song and self.playing:
-            if self.mode == 'practica':
+            if self.countin_remaining > 0.0:
+                total_ci = self.countin_total_beats * self.countin_beat_dur
+                elapsed_ci = max(0.0, total_ci - self.countin_remaining)
+                beat_ci = int(elapsed_ci // self.countin_beat_dur)
+                if beat_ci != self.countin_last_beat and 0 <= beat_ci < self.countin_total_beats:
+                    self.countin_last_beat = beat_ci
+                    self.pc_synth.play_click(accent=(beat_ci == 0))
+                self.countin_remaining -= dt
+                if self.countin_remaining <= 0.0:
+                    self.countin_remaining = 0.0
+                    self._last_metro_beat = -1
+            elif self.mode == 'practica':
                 self._avanzar_si_no_hay_notas_de_mano()
                 if self.step_idx < len(self.song.steps):
                     paso = self.song.steps[self.step_idx]
                     req = self._step_requerido(paso)
                     if req.issubset(self.step_satisfied_notes):
+                        old_idx = self.step_idx
                         self.step_satisfied_notes.clear()
                         self.step_idx += 1
                         self._avanzar_si_no_hay_notas_de_mano()
+                        # Mano fantasma en Práctica: acompaña las notas de la otra mano al avanzar
+                        if self.ghost_hand and self.hand_filter != 'both':
+                            ghost_side = 'right' if self.hand_filter == 'left' else 'left'
+                            end_idx = min(self.step_idx, len(self.song.steps))
+                            for gi in range(old_idx, max(old_idx + 1, end_idx)):
+                                if gi >= len(self.song.steps):
+                                    break
+                                gst = self.song.steps[gi]
+                                for gp, gh in zip(gst.notes, gst.hands):
+                                    if gh == ghost_side:
+                                        self._reproducir_nota_salida(gp, 62)
+                                        self._ghost_note_timers[gp] = 0.35
+                                        self.pressed_notes[gp] = self._theme_col(ghost_side)
                         if self.step_idx >= len(self.song.steps):
                             if self.loop_enabled:
+                                self._volcar_errores_sesion()
                                 self._saltar_a_compas(self.loop_start_bar)
                             else:
+                                self._volcar_errores_sesion()
                                 self.current_time = self.song.duration + 0.4
                                 self.playing = False
                                 self.btn_play.set_label('▶ Iniciar')
                 else:
                     if not self.loop_enabled:
+                        self._volcar_errores_sesion()
                         self.current_time = self.song.duration + 0.4
                         self.playing = False
                         self.btn_play.set_label('▶ Iniciar')
@@ -1155,38 +1309,42 @@ class PianoPracticaApp(Gtk.Window):
                 self.current_time += dt * self.speed
                 self.visual_time = self.current_time
 
-                # En Modo Demo suena la canción automáticamente; en Modo Normal NO reproduce música por ti
-                if self.mode == 'demo':
+                # Metrónomo sincronizado al pulso en Modo Normal y Demo
+                if self.metronome_enabled and self.song.bpm > 0:
+                    beats_per_bar = max(1, int(round(self.song.beats_per_measure)))
+                    curr_beat = int(math.floor(self.current_time * (self.song.bpm / 60.0)))
+                    if curr_beat != self._last_metro_beat and curr_beat >= 0:
+                        self._last_metro_beat = curr_beat
+                        self.pc_synth.play_click(accent=(curr_beat % beats_per_bar == 0))
+
+                # En Modo Demo suena la canción; en Modo Normal suena la Mano Fantasma si practicas 1 mano
+                play_demo = (self.mode == 'demo')
+                play_ghost = (self.mode == 'normal' and self.ghost_hand and self.hand_filter != 'both')
+                if play_demo or play_ghost:
+                    ghost_side = 'right' if self.hand_filter == 'left' else 'left'
                     audio_off = 0.025 if (self.use_pc_audio or self.midi_out is None) else 0.0
                     a_prev = prev_t + audio_off
                     a_curr = self.current_time + audio_off
                     for n in self.song.notes:
+                        if play_demo:
+                            match_hand = (self.hand_filter == 'both' or n.hand == self.hand_filter)
+                            vel_out = n.velocity
+                        else:
+                            match_hand = (n.hand == ghost_side)
+                            vel_out = max(32, int(n.velocity * 0.72))
+                        if not match_hand:
+                            continue
                         if a_prev <= n.start < a_curr:
-                            if self.hand_filter == 'both' or n.hand == self.hand_filter:
-                                if self.midi_out is not None:
-                                    try:
-                                        self.midi_out.send(mido.Message('note_on', channel=0, note=n.pitch, velocity=n.velocity))
-                                        self.active_out_notes.add(n.pitch)
-                                    except Exception:
-                                        pass
-                                if self.use_pc_audio or self.midi_out is None:
-                                    self.pc_synth.note_on(n.pitch, n.velocity)
+                            self._reproducir_nota_salida(n.pitch, vel_out)
                         if prev_t <= n.start < self.current_time:
-                            if self.hand_filter == 'both' or n.hand == self.hand_filter:
-                                col = self._theme_col('left') if n.hand == 'left' else self._theme_col('right')
-                                self.pressed_notes[n.pitch] = col
+                            col = self._theme_col('left') if n.hand == 'left' else self._theme_col('right')
+                            self.pressed_notes[n.pitch] = col
+                            if play_demo:
                                 self._spawn_hit_effect(n.pitch, col)
                         if prev_t <= n.end < self.current_time:
                             self.pressed_notes.pop(n.pitch, None)
                         if a_prev <= n.end < a_curr:
-                            if self.use_pc_audio or self.midi_out is None:
-                                self.pc_synth.note_off(n.pitch)
-                            if n.pitch in self.active_out_notes and self.midi_out is not None:
-                                try:
-                                    self.midi_out.send(mido.Message('note_off', channel=0, note=n.pitch, velocity=0))
-                                    self.active_out_notes.discard(n.pitch)
-                                except Exception:
-                                    pass
+                            self._detener_nota_salida(n.pitch)
 
                 if self.loop_enabled:
                     end_sec = next(
@@ -1194,9 +1352,36 @@ class PianoPracticaApp(Gtk.Window):
                         self.song.duration + 0.3,
                     )
                     if self.current_time >= end_sec:
+                        # Auto-aceleración progresiva en bucle si precisión >= 95%
+                        if self.mode == 'normal' and self.auto_ramp:
+                            loop_idxs = [
+                                i for i, n in enumerate(self.song.notes)
+                                if self.loop_start_bar <= n.measure <= self.loop_end_bar
+                                and MIN_NOTE <= n.pitch <= MAX_NOTE
+                                and (self.hand_filter == 'both' or n.hand == self.hand_filter)
+                            ]
+                            if loop_idxs:
+                                hits_loop = sum(1 for i in loop_idxs if i in self.normal_hit_notes)
+                                pct_loop = (hits_loop / len(loop_idxs)) * 100.0
+                                if pct_loop >= 95.0:
+                                    cur_v = int(round(self.scale_speed.get_value()))
+                                    if cur_v < 120:
+                                        nxt_v = min(120, cur_v + 5)
+                                        self.scale_speed.set_value(nxt_v)
+                                        self._show_toast(
+                                            f'📈 ¡{pct_loop:.0f}% en el bucle! Velocidad → {nxt_v}%',
+                                            (0.20, 0.94, 0.65),
+                                        )
+                                    else:
+                                        self._show_toast(
+                                            f'🔥 ¡{pct_loop:.0f}% al máximo (120%)!',
+                                            (1.00, 0.84, 0.32),
+                                        )
+                        self._volcar_errores_sesion()
                         self.detener_notas_salida()
                         if self.mode == 'demo':
                             self.pressed_notes.clear()
+                        self._last_metro_beat = -1
                         self._saltar_a_compas(self.loop_start_bar)
                 elif self.current_time >= self.song.duration + 0.5:
                     self.detener_notas_salida()
@@ -1213,6 +1398,16 @@ class PianoPracticaApp(Gtk.Window):
                         self.final_total = max(1, total_exp)
                         self.final_hits = len(self.normal_hit_notes)
                         self.final_score_pct = min(100.0, (self.final_hits / self.final_total) * 100.0)
+                        self.is_new_record = self.progress.registrar_resultado(
+                            self._song_key(),
+                            self.hand_filter,
+                            self.final_score_pct,
+                            self.normal_max_streak,
+                            int(round(self.speed * 100)),
+                            self.session_bar_errors,
+                        )
+                        self.session_bar_errors.clear()
+                        self._library_dirty = True
                         self.show_score_banner = True
 
         self.actualizar_info()
@@ -1241,6 +1436,11 @@ class PianoPracticaApp(Gtk.Window):
                 )
             else:
                 self.info_lbl.set_markup('<span size="14500" foreground="#38bdf8"><b>🎉 ¡Completada!</b></span>')
+        elif self.countin_remaining > 0.0:
+            beat_num = max(1, min(self.countin_total_beats, self.countin_last_beat + 1))
+            self.info_lbl.set_markup(
+                f'<span size="14500" foreground="#fbbf24"><b>⏱ Cuenta atrás: {beat_num} / {self.countin_total_beats}</b></span>'
+            )
         elif self.mode == 'normal' and self.waiting_first_note:
             self.info_lbl.set_markup(
                 '<span size="14000" foreground="#fbbf24"><b>🎹 Toca cualquier nota para empezar...</b></span>'
@@ -1852,6 +2052,76 @@ class PianoPracticaApp(Gtk.Window):
                 bars_per_system=4,
             )
 
+        # Feedback flotante de ritmo (PERFECTO / TEMPRANO / TARDE)
+        if self.timing_feedback is not None and roll_h > 90:
+            tf_lbl, tf_col, tf_age = self.timing_feedback
+            alpha = max(0.0, 1.0 - (tf_age / 0.75))
+            rise = tf_age * 28.0
+            cr.select_font_face('Sans', cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
+            cr.set_font_size(14.5)
+            ext = cr.text_extents(tf_lbl)
+            pw = ext.width + 26.0
+            ph = 28.0
+            px = (w - pw) / 2.0
+            py = roll_h - 42.0 - rise
+            rounded_rect(cr, px, py, pw, ph, 14.0)
+            cr.set_source_rgba(0.04, 0.07, 0.12, 0.82 * alpha)
+            cr.fill_preserve()
+            cr.set_source_rgba(*tf_col, 0.90 * alpha)
+            cr.set_line_width(1.6)
+            cr.stroke()
+            cr.set_source_rgba(*tf_col, alpha)
+            cr.move_to(px + (pw - ext.width) / 2.0, py + 19.0)
+            cr.show_text(tf_lbl)
+
+        # Notificación flotante (Auto-acelerar bucle / Compases difíciles)
+        if self.toast_msg is not None and roll_h > 80:
+            tm_txt, tm_col, tm_age = self.toast_msg
+            alpha = 1.0 if tm_age < 1.8 else max(0.0, 1.0 - (tm_age - 1.8) / 0.6)
+            cr.select_font_face('Sans', cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
+            cr.set_font_size(13.0)
+            ext = cr.text_extents(tm_txt)
+            pw = ext.width + 28.0
+            ph = 32.0
+            px = (w - pw) / 2.0
+            py = 56.0
+            rounded_rect(cr, px, py, pw, ph, 16.0)
+            cr.set_source_rgba(0.04, 0.07, 0.13, 0.90 * alpha)
+            cr.fill_preserve()
+            cr.set_source_rgba(*tm_col, 0.92 * alpha)
+            cr.set_line_width(1.6)
+            cr.stroke()
+            cr.set_source_rgba(0.96, 0.98, 1.0, alpha)
+            cr.move_to(px + (pw - ext.width) / 2.0, py + 21.0)
+            cr.show_text(tm_txt)
+
+        # Overlay grande de cuenta atrás (1 · 2 · 3 · 4)
+        if self.countin_remaining > 0.0 and roll_h > 100:
+            beat_num = max(1, min(self.countin_total_beats, self.countin_last_beat + 1))
+            cx_ci = w / 2.0
+            cy_ci = roll_h / 2.0
+            cr.arc(cx_ci, cy_ci, 54.0, 0.0, 2.0 * math.pi)
+            cr.set_source_rgba(0.04, 0.07, 0.14, 0.86)
+            cr.fill_preserve()
+            cr.set_source_rgba(1.00, 0.84, 0.32, 0.95)
+            cr.set_line_width(3.0)
+            cr.stroke()
+
+            b_str = str(beat_num)
+            cr.select_font_face('Sans', cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
+            cr.set_font_size(48.0)
+            eb = cr.text_extents(b_str)
+            cr.set_source_rgb(1.0, 0.96, 0.82)
+            cr.move_to(cx_ci - eb.width / 2.0 - eb.x_bearing, cy_ci + eb.height / 2.0)
+            cr.show_text(b_str)
+
+            sub_ci = 'CUENTA ATRÁS · PREPÁRATE'
+            cr.set_font_size(11.5)
+            es = cr.text_extents(sub_ci)
+            cr.set_source_rgba(0.88, 0.92, 0.98, 0.90)
+            cr.move_to(cx_ci - es.width / 2.0, cy_ci + 76.0)
+            cr.show_text(sub_ci)
+
         # Banner de porcentaje final motivacional en Modo Normal
         if self.mode == 'normal' and self.show_score_banner:
             bw_c, bh_c = 440.0, 175.0
@@ -1899,10 +2169,14 @@ class PianoPracticaApp(Gtk.Window):
             cr.move_to(bx_c + (bw_c - e3.width) / 2.0, by_c + 134)
             cr.show_text(det)
 
-            tip_r = 'Pulsa ⏮ Reiniciar para mejorar tu récord'
+            if self.is_new_record:
+                tip_r = '✨ ¡NUEVO RÉCORD PERSONAL GUARDADO!'
+                cr.set_source_rgb(0.20, 0.94, 0.65)
+            else:
+                tip_r = 'Pulsa ⏮ Reiniciar para mejorar tu récord'
+                cr.set_source_rgb(0.58, 0.64, 0.74)
             cr.set_font_size(11.5)
             e4 = cr.text_extents(tip_r)
-            cr.set_source_rgb(0.58, 0.64, 0.74)
             cr.move_to(bx_c + (bw_c - e4.width) / 2.0, by_c + 158)
             cr.show_text(tip_r)
 
@@ -2032,6 +2306,29 @@ class PianoPracticaApp(Gtk.Window):
                 cr.set_source_rgba(0.70, 0.78, 0.88, 0.55)
                 cr.move_to(mx + 3, bar_y + bar_h - 4)
                 cr.show_text(str(m_num))
+
+        # Mapa de calor de errores por compás (franja inferior roja/ámbar)
+        err_map = self.progress.obtener_errores_compas(self._song_key())
+        for em, ec in self.session_bar_errors.items():
+            if ec > 0:
+                err_map[em] = err_map.get(em, 0) + ec
+        if err_map:
+            max_err = max(err_map.values())
+            for em, ec in err_map.items():
+                if em > total_m:
+                    continue
+                t0 = self._measure_to_time(em)
+                t1 = self._measure_to_time(em + 1) if em < total_m else c.duration
+                ex0 = pad_x + (t0 / c.duration) * uw
+                ex1 = max(ex0 + 3.0, pad_x + (t1 / c.duration) * uw)
+                ratio = min(1.0, ec / max(1, max_err))
+                alpha_h = 0.28 + 0.58 * ratio
+                if ratio >= 0.6:
+                    cr.set_source_rgba(1.00, 0.24, 0.30, alpha_h)
+                else:
+                    cr.set_source_rgba(0.98, 0.62, 0.18, alpha_h)
+                cr.rectangle(ex0, bar_y + bar_h - 5.0, ex1 - ex0, 4.5)
+                cr.fill()
 
         prog_x = pad_x + max(0.0, min(1.0, self.visual_time / c.duration)) * uw
         rounded_rect(cr, pad_x, bar_y, max(2.0, prog_x - pad_x), bar_h, 6.0)
@@ -2224,6 +2521,15 @@ class PianoPracticaApp(Gtk.Window):
             nxt_st = 'dark' if self.staff_style == 'parchment' else 'parchment'
             self.staff_style_btns[nxt_st].set_active(True)
             return True
+        if kv in (Gdk.KEY_m, Gdk.KEY_M):
+            self.chk_metronome.set_active(not self.chk_metronome.get_active())
+            return True
+        if kv in (Gdk.KEY_f, Gdk.KEY_F):
+            self.chk_ghost.set_active(not self.chk_ghost.get_active())
+            return True
+        if kv in (Gdk.KEY_d, Gdk.KEY_D):
+            self.on_loop_hardest_bars()
+            return True
         return False
 
     def on_toggle_play(self, *_):
@@ -2231,18 +2537,78 @@ class PianoPracticaApp(Gtk.Window):
         self.btn_play.set_label('⏸ Pausar' if self.playing else '▶ Iniciar')
         if self.playing:
             self.show_score_banner = False
+            self.is_new_record = False
+            self._last_metro_beat = -1
             if self.mode == 'normal' and self.current_time <= 0.05:
-                self.waiting_first_note = True
                 self.normal_hit_notes.clear()
                 self.streak = 0
                 self.normal_max_streak = 0
-            if self.mode == 'demo':
+                if self.metronome_enabled:
+                    self.waiting_first_note = False
+                    self._iniciar_cuenta_atras()
+                else:
+                    self.waiting_first_note = True
+            elif self.mode == 'normal' and self.metronome_enabled:
+                self._iniciar_cuenta_atras()
+            elif self.mode == 'demo':
                 self._forzar_voz_piano_yamaha()
+                if self.metronome_enabled:
+                    self._iniciar_cuenta_atras()
         else:
             self.waiting_first_note = False
+            self.countin_remaining = 0.0
             self.detener_notas_salida()
             if self.mode == 'demo':
                 self.pressed_notes.clear()
+
+    def on_metronome_toggled(self, chk):
+        self.metronome_enabled = chk.get_active()
+        self._last_metro_beat = -1
+        if not self.metronome_enabled:
+            self.countin_remaining = 0.0
+        self._show_toast(
+            '⏱ Metrónomo activado' if self.metronome_enabled else '⏱ Metrónomo desactivado',
+            (0.98, 0.78, 0.20) if self.metronome_enabled else (0.58, 0.64, 0.74),
+        )
+
+    def on_ghost_hand_toggled(self, chk):
+        self.ghost_hand = chk.get_active()
+        if not self.ghost_hand:
+            self.detener_notas_salida()
+        self._show_toast(
+            '👻 Mano fantasma activada' if self.ghost_hand else '👻 Mano fantasma desactivada',
+            (0.30, 0.92, 0.96) if self.ghost_hand else (0.58, 0.64, 0.74),
+        )
+
+    def on_auto_ramp_toggled(self, chk):
+        self.auto_ramp = chk.get_active()
+        self._show_toast(
+            '📈 Auto-acelerar bucle activado (+5% si ≥95%)' if self.auto_ramp else '📈 Auto-acelerar bucle desactivado',
+            (0.20, 0.94, 0.65) if self.auto_ramp else (0.58, 0.64, 0.74),
+        )
+
+    def on_loop_hardest_bars(self, *_):
+        if not self.song:
+            return
+        rango = self.progress.obtener_peor_rango(
+            self._song_key(),
+            self.song.total_measures,
+            ancho=3,
+            extra_errors=self.session_bar_errors,
+        )
+        if rango is None:
+            self._show_toast('🎯 Aún no hay fallos registrados en esta canción', (0.58, 0.64, 0.74))
+            return
+        b_start, b_end, total_err = rango
+        self.loop_start_bar = b_start
+        self.loop_end_bar = b_end
+        self.loop_enabled = True
+        self._sync_loop_ui()
+        self._saltar_a_compas(b_start)
+        self._show_toast(
+            f'🎯 Bucle en compases difíciles: {b_start}–{b_end} ({total_err} fallos)',
+            (1.00, 0.42, 0.48),
+        )
 
     def on_pc_audio_toggled(self, chk):
         self.use_pc_audio = chk.get_active()
@@ -2254,6 +2620,7 @@ class PianoPracticaApp(Gtk.Window):
             return
         self.mode = mode_id
         self.waiting_first_note = False
+        self.countin_remaining = 0.0
         self.show_score_banner = False
         self.step_satisfied_notes.clear()
         self.normal_hit_notes.clear()
@@ -2316,6 +2683,7 @@ class PianoPracticaApp(Gtk.Window):
         dialog.destroy()
 
     def al_cerrar(self, *_):
+        self._volcar_errores_sesion()
         self.detener_notas_salida()
         self.pc_synth.stop()
         for port in (self.midi_in, self.midi_out):
