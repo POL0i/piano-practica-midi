@@ -1,6 +1,7 @@
 #!/usr/bin/python3
 """Practicador visual de piano estilo Neón (GTK 3 + Cairo + USB-MIDI) con Biblioteca y Preview."""
 
+from bisect import bisect_left, bisect_right
 import math
 import random
 from dataclasses import dataclass
@@ -14,7 +15,7 @@ import cairo
 import mido
 
 from midi_loader import CancionMIDI, cargar_midi, midi_to_name
-from pc_synth import PianoSynthPC
+from pc_synth import crear_sintetizador_pc
 from progress_store import ProgressStore, SettingsStore
 from staff_renderer import draw_grand_staff
 
@@ -332,7 +333,7 @@ class PianoPracticaApp(Gtk.Window):
         self.step_satisfied_notes: Set[int] = set()
         self.wrong_flash_notes: Dict[int, float] = {}
         self.active_out_notes: Set[int] = set()
-        self.pc_synth = PianoSynthPC()
+        self.pc_synth = crear_sintetizador_pc()
         self.use_pc_audio = False
         self.key_rects: Dict[int, tuple] = {}
         self.hit_effects: List[HitEffect] = []
@@ -367,6 +368,10 @@ class PianoPracticaApp(Gtk.Window):
         self.speed = saved_spd / 100.0
         self._bg_cache: Optional[cairo.ImageSurface] = None
         self._bg_cache_key: Tuple[str, int, int] = ('', 0, 0)
+        self._kb_cache: Optional[cairo.ImageSurface] = None
+        self._kb_cache_key: Tuple = ()
+        self._note_starts: List[float] = []
+        self._max_note_dur: float = 1.0
         self.progress = ProgressStore()
         self.session_bar_errors: Dict[int, int] = {}
         self._library_dirty: bool = False
@@ -524,6 +529,7 @@ class PianoPracticaApp(Gtk.Window):
         row_not.pack_start(not_box, False, False, 0)
 
         self.chk_pc_audio = Gtk.CheckButton(label='🔊 Audio PC')
+        self.chk_pc_audio.set_tooltip_text(f'Motor activo: {self.pc_synth.backend_name}')
         self.chk_pc_audio.connect('toggled', self.on_pc_audio_toggled)
         row_not.pack_end(self.chk_pc_audio, False, False, 0)
         pop_box.pack_start(row_not, False, False, 0)
@@ -1073,6 +1079,8 @@ class PianoPracticaApp(Gtk.Window):
         self.detener_notas_salida()
         self.current_song_path = path
         self.song = self._obtener_midi_cacheado(path)
+        self._note_starts = [n.start for n in self.song.notes]
+        self._max_note_dur = max((n.end - n.start for n in self.song.notes), default=1.0)
         titulo_corto = Path(path).stem.replace('_', ' ')
         if len(titulo_corto) > 22:
             titulo_corto = titulo_corto[:20] + '…'
@@ -1172,9 +1180,12 @@ class PianoPracticaApp(Gtk.Window):
                 self.session_bar_errors[m_err] = self.session_bar_errors.get(m_err, 0) + 1
         elif self.mode == 'normal':
             matched = False
-            for idx, n in enumerate(self.song.notes):
+            i0 = bisect_left(self._note_starts, self.current_time - 0.35)
+            i1 = bisect_right(self._note_starts, self.current_time + 0.35)
+            for idx in range(i0, i1):
                 if idx in self.normal_hit_notes:
                     continue
+                n = self.song.notes[idx]
                 if self.hand_filter != 'both' and n.hand != self.hand_filter:
                     continue
                 if n.pitch == pitch and abs(n.start - self.current_time) <= 0.30:
@@ -1214,6 +1225,8 @@ class PianoPracticaApp(Gtk.Window):
                         self.pressed_notes.pop(msg.note, None)
                 elif msg.type == 'control_change' and msg.control == 64:
                     down = (msg.value >= 64)
+                    if self.use_pc_audio or self.midi_out is None:
+                        self.pc_synth.set_sustain(down)
                     if self.sustain_down and not down:
                         for sn in list(self.sustained_notes):
                             self.pressed_notes.pop(sn, None)
@@ -1418,10 +1431,15 @@ class PianoPracticaApp(Gtk.Window):
                 play_ghost = (self.mode == 'normal' and self.ghost_hand and self.hand_filter != 'both')
                 if play_demo or play_ghost:
                     ghost_side = 'right' if self.hand_filter == 'left' else 'left'
-                    audio_off = 0.025 if (self.use_pc_audio or self.midi_out is None) else 0.0
+                    # Con motor Rust (cpal) no hace falta compensación artificial de pipe
+                    is_rust = self.pc_synth.backend_name.startswith('Rust')
+                    audio_off = 0.0 if (is_rust or (self.midi_out is not None and not self.use_pc_audio)) else 0.025
                     a_prev = prev_t + audio_off
                     a_curr = self.current_time + audio_off
-                    for n in self.song.notes:
+                    i0 = bisect_left(self._note_starts, prev_t - self._max_note_dur - 0.05)
+                    i1 = bisect_right(self._note_starts, a_curr + 0.02)
+                    for idx_n in range(i0, i1):
+                        n = self.song.notes[idx_n]
                         if play_demo:
                             match_hand = (self.hand_filter == 'both' or n.hand == self.hand_filter)
                             vel_out = n.velocity
@@ -1873,8 +1891,10 @@ class PianoPracticaApp(Gtk.Window):
             if self.mode == 'practica' and self.step_idx < len(self.song.steps):
                 target_notes = self._step_requerido(self.song.steps[self.step_idx])
 
+            i0 = bisect_left(self._note_starts, t_view - self._max_note_dur - 0.20)
+            i1 = bisect_right(self._note_starts, t_view + lookahead + 0.05)
             visibles = [
-                n for n in self.song.notes
+                n for n in self.song.notes[i0:i1]
                 if n.end >= t_view - 0.15 and n.start <= t_view + lookahead and n.pitch in self.key_rects
             ]
             by_pitch: Dict[int, list] = {}
@@ -2001,20 +2021,104 @@ class PianoPracticaApp(Gtk.Window):
                 cr.arc(sx, sy, sz * inv, 0, 2 * math.pi)
                 cr.fill()
 
-        # Franja superior de fieltro carmesí (estilo piano acústico)
+        # Teclado 3D cacheado en ImageSurface (reposo) + redibujado solo de teclas activas
         felt_h = 5.0
-        fr, fg, fb = theme['felt']
-        fgrad = cairo.LinearGradient(0, roll_h, 0, roll_h + felt_h)
-        fgrad.add_color_stop_rgb(0.0, fr * 0.65, fg * 0.65, fb * 0.65)
-        fgrad.add_color_stop_rgb(0.55, fr, fg, fb)
-        fgrad.add_color_stop_rgb(1.0, fr * 0.45, fg * 0.45, fb * 0.45)
-        cr.set_source(fgrad)
-        cr.rectangle(0, roll_h, w, felt_h)
-        cr.fill()
-
-        # Teclas blancas 3D con bisel inferior y hundimiento al pulsar
         key_top_y = roll_h + felt_h
-        for n in white_notes:
+        kb_key = (self.theme_id, int(w), int(piano_h), self.spanish_names)
+        if self._kb_cache is None or self._kb_cache_key != kb_key:
+            ksurf = cairo.ImageSurface(cairo.FORMAT_ARGB32, max(1, int(w)), max(1, int(piano_h)))
+            kcr = cairo.Context(ksurf)
+            fr, fg, fb = theme['felt']
+            fgrad = cairo.LinearGradient(0, 0, 0, felt_h)
+            fgrad.add_color_stop_rgb(0.0, fr * 0.65, fg * 0.65, fb * 0.65)
+            fgrad.add_color_stop_rgb(0.55, fr, fg, fb)
+            fgrad.add_color_stop_rgb(1.0, fr * 0.45, fg * 0.45, fb * 0.45)
+            kcr.set_source(fgrad)
+            kcr.rectangle(0, 0, w, felt_h)
+            kcr.fill()
+
+            for n in white_notes:
+                kx, _, kw, kh = self.key_rects[n]
+                kh_vis = max(20.0, kh - felt_h)
+                key_grad = cairo.LinearGradient(kx, felt_h, kx, felt_h + kh_vis)
+                if theme['ivory']:
+                    key_grad.add_color_stop_rgb(0.00, 0.84, 0.82, 0.78)
+                    key_grad.add_color_stop_rgb(0.08, 0.96, 0.94, 0.90)
+                    key_grad.add_color_stop_rgb(0.90, 0.91, 0.88, 0.83)
+                    key_grad.add_color_stop_rgb(1.00, 0.78, 0.75, 0.70)
+                else:
+                    key_grad.add_color_stop_rgb(0.00, 0.84, 0.88, 0.93)
+                    key_grad.add_color_stop_rgb(0.10, 0.97, 0.98, 1.00)
+                    key_grad.add_color_stop_rgb(0.92, 0.87, 0.90, 0.94)
+                    key_grad.add_color_stop_rgb(1.00, 0.76, 0.80, 0.86)
+                kcr.set_source(key_grad)
+                rounded_rect(kcr, kx + 0.6, felt_h, kw - 1.4, kh_vis - 2.5, 3.0)
+                kcr.fill_preserve()
+                kcr.set_source_rgb(0.10, 0.11, 0.14)
+                kcr.set_line_width(1.0)
+                kcr.stroke()
+                kcr.set_source_rgba(0.0, 0.0, 0.0, 0.22)
+                kcr.rectangle(kx + 1.0, felt_h + kh_vis - 3.0, kw - 2.2, 3.0)
+                kcr.fill()
+                kcr.set_source_rgb(0.08, 0.09, 0.12 if n % 12 == 0 else 0.36)
+                kcr.select_font_face('Sans', cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
+                kcr.set_font_size(12.0 if n % 12 == 0 else 11.0)
+                txt = midi_to_name(n, self.spanish_names)
+                ext = kcr.text_extents(txt)
+                kcr.move_to(kx + (kw - ext.width) / 2.0, felt_h + kh_vis - 10.0)
+                kcr.show_text(txt)
+
+            fshad = cairo.LinearGradient(0, felt_h, 0, felt_h + 9.0)
+            fshad.add_color_stop_rgba(0.0, 0.0, 0.0, 0.0, 0.45)
+            fshad.add_color_stop_rgba(1.0, 0.0, 0.0, 0.0, 0.00)
+            kcr.set_source(fshad)
+            kcr.rectangle(0, felt_h, w, 9.0)
+            kcr.fill()
+
+            for n in range(MIN_NOTE, MAX_NOTE + 1):
+                if not is_black(n):
+                    continue
+                kx, _, kw, kh = self.key_rects[n]
+                kh_vis = max(16.0, kh - felt_h)
+                kcr.set_source_rgba(0.0, 0.0, 0.0, 0.32)
+                rounded_rect(kcr, kx + 2.5, felt_h + 3.0, kw, kh_vis + 2.0, 3.0)
+                kcr.fill()
+                bgrad = cairo.LinearGradient(kx, felt_h, kx, felt_h + kh_vis)
+                bgrad.add_color_stop_rgb(0.00, 0.22, 0.24, 0.29)
+                bgrad.add_color_stop_rgb(0.78, 0.06, 0.07, 0.10)
+                bgrad.add_color_stop_rgb(0.92, 0.16, 0.18, 0.22)
+                bgrad.add_color_stop_rgb(1.00, 0.04, 0.05, 0.07)
+                kcr.set_source(bgrad)
+                rounded_rect(kcr, kx, felt_h, kw, kh_vis, 3.0)
+                kcr.fill_preserve()
+                kcr.set_source_rgb(0.02, 0.03, 0.05)
+                kcr.set_line_width(1.0)
+                kcr.stroke()
+                kcr.set_source_rgba(1.0, 1.0, 1.0, 0.11)
+                rounded_rect(kcr, kx + 2.2, felt_h + 2.0, max(2.0, kw - 4.4), max(4.0, kh_vis - 14.0), 2.0)
+                kcr.fill()
+                btxt = midi_to_name(n, self.spanish_names)[:-1]
+                kcr.select_font_face('Sans', cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
+                kcr.set_font_size(9.5)
+                bext = kcr.text_extents(btxt)
+                kcr.set_source_rgba(1.0, 1.0, 1.0, 0.55)
+                kcr.move_to(kx + (kw - bext.width) / 2.0, felt_h + kh_vis - 8.0)
+                kcr.show_text(btxt)
+
+            self._kb_cache = ksurf
+            self._kb_cache_key = kb_key
+
+        cr.set_source_surface(self._kb_cache, 0, roll_h)
+        cr.paint()
+
+        active_keys = set(self.pressed_notes.keys()) | target_notes | set(self.wrong_flash_notes.keys())
+        dirty_blacks: Set[int] = set()
+        for n in active_keys:
+            if n not in self.key_rects:
+                continue
+            if is_black(n):
+                dirty_blacks.add(n)
+                continue
             kx, ky, kw, kh = self.key_rects[n]
             kh_vis = max(20.0, kh - felt_h)
             pressed = n in self.pressed_notes
@@ -2031,21 +2135,8 @@ class PianoPracticaApp(Gtk.Window):
                 cr.set_source(kgrad)
             elif n in target_notes and n in self.step_satisfied_notes:
                 cr.set_source_rgb(*theme['hit'])
-            elif n in target_notes:
-                cr.set_source_rgb(0.68, 0.92, 1.00) if not theme['ivory'] else cr.set_source_rgb(1.00, 0.91, 0.62)
             else:
-                key_grad = cairo.LinearGradient(kx, key_top_y, kx, key_top_y + kh_vis)
-                if theme['ivory']:
-                    key_grad.add_color_stop_rgb(0.00, 0.84, 0.82, 0.78)
-                    key_grad.add_color_stop_rgb(0.08, 0.96, 0.94, 0.90)
-                    key_grad.add_color_stop_rgb(0.90, 0.91, 0.88, 0.83)
-                    key_grad.add_color_stop_rgb(1.00, 0.78, 0.75, 0.70)
-                else:
-                    key_grad.add_color_stop_rgb(0.00, 0.84, 0.88, 0.93)
-                    key_grad.add_color_stop_rgb(0.10, 0.97, 0.98, 1.00)
-                    key_grad.add_color_stop_rgb(0.92, 0.87, 0.90, 0.94)
-                    key_grad.add_color_stop_rgb(1.00, 0.76, 0.80, 0.86)
-                cr.set_source(key_grad)
+                cr.set_source_rgb(0.68, 0.92, 1.00) if not theme['ivory'] else cr.set_source_rgb(1.00, 0.91, 0.62)
 
             rounded_rect(cr, kx + 0.6, key_top_y + dy, kw - 1.4, kh_vis - dy - (0.0 if pressed else 2.5), 3.0)
             cr.fill_preserve()
@@ -2058,32 +2149,26 @@ class PianoPracticaApp(Gtk.Window):
                 cr.rectangle(kx + 1.0, key_top_y + kh_vis - 3.0, kw - 2.2, 3.0)
                 cr.fill()
 
-            cr.set_source_rgb(0.08, 0.09, 0.12 if n in target_notes or n % 12 == 0 else 0.36)
+            cr.set_source_rgb(0.08, 0.09, 0.12)
             cr.select_font_face('Sans', cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
-            cr.set_font_size(12.0 if n % 12 == 0 or n in target_notes else 11.0)
+            cr.set_font_size(12.0)
             txt = midi_to_name(n, self.spanish_names)
             ext = cr.text_extents(txt)
             cr.move_to(kx + (kw - ext.width) / 2.0, key_top_y + kh_vis - 10 + (1.5 if pressed else 0.0))
             cr.show_text(txt)
 
-        # Sombra proyectada por el fieltro carmesí sobre las teclas
-        fshad = cairo.LinearGradient(0, key_top_y, 0, key_top_y + 9.0)
-        fshad.add_color_stop_rgba(0.0, 0.0, 0.0, 0.0, 0.45)
-        fshad.add_color_stop_rgba(1.0, 0.0, 0.0, 0.0, 0.00)
-        cr.set_source(fshad)
-        cr.rectangle(0, key_top_y, w, 9.0)
-        cr.fill()
+            # Marcar teclas negras adyacentes para preservar el orden Z sobre esta tecla blanca
+            if n - 1 >= MIN_NOTE and is_black(n - 1):
+                dirty_blacks.add(n - 1)
+            if n + 1 <= MAX_NOTE and is_black(n + 1):
+                dirty_blacks.add(n + 1)
 
-        # Teclas negras 3D con bisel superior y sombra proyectada
-        for n in range(MIN_NOTE, MAX_NOTE + 1):
-            if not is_black(n):
-                continue
+        for n in dirty_blacks:
             kx, ky, kw, kh = self.key_rects[n]
             kh_vis = max(16.0, kh - felt_h)
             pressed = n in self.pressed_notes
             dy = 2.0 if pressed else 0.0
 
-            # Sombra proyectada sobre las teclas blancas
             cr.set_source_rgba(0.0, 0.0, 0.0, 0.32 if not pressed else 0.16)
             rounded_rect(cr, kx + 2.5, key_top_y + 3.0, kw, kh_vis + 2.0, 3.0)
             cr.fill()
@@ -2113,7 +2198,6 @@ class PianoPracticaApp(Gtk.Window):
             cr.set_line_width(1.0)
             cr.stroke()
 
-            # Bisel superior satinado
             if not pressed and n not in self.wrong_flash_notes:
                 cr.set_source_rgba(1.0, 1.0, 1.0, 0.11)
                 rounded_rect(cr, kx + 2.2, key_top_y + 2.0, max(2.0, kw - 4.4), max(4.0, kh_vis - 14.0), 2.0)

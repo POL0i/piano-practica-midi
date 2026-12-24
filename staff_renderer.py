@@ -1,8 +1,26 @@
 """Renderizador vectorial de partitura (Grand Staff: Clave de Sol y Fa) en Cairo puro."""
 
+from bisect import bisect_left, bisect_right
 import math
 from typing import Dict, List, Optional, Set, Tuple
 import cairo
+
+_STAFF_SYS_CACHE: Dict[str, object] = {'key': None, 'surface': None, 'notes': [], 'geom': None}
+_SONG_IDX_CACHE: Dict[int, Tuple[List[float], List[int], Dict[int, float]]] = {}
+
+
+def _get_song_staff_index(song):
+    sid = id(song)
+    cached = _SONG_IDX_CACHE.get(sid)
+    if cached is not None:
+        return cached
+    m_times = [mt for m_num, mt in song.measure_times if m_num <= song.total_measures]
+    m_map = {m_num: mt for m_num, mt in song.measure_times}
+    note_measures = [n.measure for n in song.notes]
+    if len(_SONG_IDX_CACHE) > 8:
+        _SONG_IDX_CACHE.clear()
+    _SONG_IDX_CACHE[sid] = (m_times, note_measures, m_map)
+    return m_times, note_measures, m_map
 
 # Mapeo semitono (0..11) -> (paso diatónico 0..6, es_sostenido)
 _SEMITONE_TO_DIATONIC = [
@@ -240,22 +258,13 @@ def draw_grand_staff(
     loop_end_bar: int = 4,
     bars_per_system: int = 4,
 ):
-    """Dibuja el panel de partitura sincronizada (Clave de Sol + Clave de Fa) en el rectángulo (x, y, w, h)."""
-    if w < 120 or h < 90:
+    """Dibuja el panel Grand Staff usando caché ImageSurface por sistema de 4 compases."""
+    iw, ih = int(round(w)), int(round(h))
+    if iw < 120 or ih < 80:
         return
-
-    cr.save()
-    cr.rectangle(x, y, w, h)
-    cr.clip()
 
     is_parchment = (staff_style == 'parchment')
     if is_parchment:
-        bg = cairo.LinearGradient(0, y, 0, y + h)
-        bg.add_color_stop_rgb(0.0, 0.965, 0.945, 0.895)
-        bg.add_color_stop_rgb(1.0, 0.925, 0.895, 0.825)
-        cr.set_source(bg)
-        cr.rectangle(x, y, w, h)
-        cr.fill()
         staff_line_rgba = (0.20, 0.17, 0.14, 0.68)
         ink_rgba = (0.10, 0.09, 0.08, 0.94)
         muted_rgba = (0.38, 0.34, 0.29, 0.70)
@@ -263,12 +272,6 @@ def draw_grand_staff(
         playhead_core = (0.88, 0.56, 0.14, 0.95)
         playhead_glow = (0.96, 0.68, 0.20)
     else:
-        bg = cairo.LinearGradient(0, y, 0, y + h)
-        bg.add_color_stop_rgb(0.0, 0.032, 0.048, 0.082)
-        bg.add_color_stop_rgb(1.0, 0.048, 0.070, 0.115)
-        cr.set_source(bg)
-        cr.rectangle(x, y, w, h)
-        cr.fill()
         staff_line_rgba = (0.62, 0.72, 0.86, 0.30)
         ink_rgba = (0.90, 0.94, 0.98, 0.92)
         muted_rgba = (0.55, 0.63, 0.75, 0.55)
@@ -276,276 +279,309 @@ def draw_grand_staff(
         playhead_core = (0.25, 0.88, 1.00, 0.95)
         playhead_glow = (0.20, 0.82, 1.00)
 
-    # Sombra superior proyectada por el borde inferior del teclado
-    top_sh = cairo.LinearGradient(0, y, 0, y + 10.0)
-    top_sh.add_color_stop_rgba(0.0, 0.0, 0.0, 0.0, 0.34 if is_parchment else 0.55)
-    top_sh.add_color_stop_rgba(1.0, 0.0, 0.0, 0.0, 0.00)
-    cr.set_source(top_sh)
-    cr.rectangle(x, y, w, 10.0)
-    cr.fill()
+    # Determinar bloque de 4 compases actual con bisect O(log M)
+    if song and song.notes:
+        m_times, note_measures, measure_time_map = _get_song_staff_index(song)
+        pos_m = bisect_right(m_times, visual_time + 1e-4)
+        m_cur = max(1, min(song.total_measures, pos_m if pos_m > 0 else 1))
+        blk_start = ((m_cur - 1) // bars_per_system) * bars_per_system + 1
+        blk_end = min(song.total_measures, blk_start + bars_per_system - 1)
+    else:
+        m_times, note_measures, measure_time_map = [], [], {}
+        m_cur = 1
+        blk_start = 1
+        blk_end = 1
 
-    # Geometría del Grand Staff
-    line_sp = max(6.5, min(11.0, h / 19.5))
-    staff_h = line_sp * 4.0
-    gap_h = line_sp * 4.6
-    total_sys_h = staff_h * 2.0 + gap_h
-    sys_top_y = y + (h - total_sys_h) * 0.52
-    treble_top_y = sys_top_y
-    treble_bot_y = treble_top_y + staff_h
-    bass_top_y = treble_bot_y + gap_h
-    bass_bot_y = bass_top_y + staff_h
+    cache_key = (
+        id(song) if song else 0,
+        blk_start,
+        blk_end,
+        iw,
+        ih,
+        hand_filter,
+        staff_style,
+        theme['left'],
+        theme['right'],
+        loop_enabled,
+        loop_start_bar if loop_enabled else 0,
+        loop_end_bar if loop_enabled else 0,
+        bars_per_system,
+    )
 
-    left_margin = x + 32.0
-    right_margin = x + w - 24.0
-    header_w = 68.0
-    music_x0 = left_margin + header_w
-    music_w = max(80.0, right_margin - music_x0)
+    if _STAFF_SYS_CACHE['key'] != cache_key:
+        surf = cairo.ImageSurface(cairo.FORMAT_ARGB32, iw, ih)
+        scr = cairo.Context(surf)
 
-    # Líneas horizontales de ambos pentagramas
-    cr.set_source_rgba(*staff_line_rgba)
-    cr.set_line_width(1.0)
-    for base_y in (treble_top_y, bass_top_y):
-        for i in range(5):
-            ly = base_y + i * line_sp
-            cr.move_to(left_margin, ly)
-            cr.line_to(right_margin, ly)
-            cr.stroke()
-
-    # Barra vertical izquierda + llave de piano + claves
-    cr.set_source_rgba(*ink_rgba)
-    cr.set_line_width(1.8)
-    cr.move_to(left_margin, treble_top_y)
-    cr.line_to(left_margin, bass_bot_y)
-    cr.stroke()
-
-    _draw_brace(cr, left_margin - 6.0, treble_top_y, bass_bot_y, ink_rgba)
-    _draw_treble_clef(cr, left_margin + 20.0, treble_bot_y, line_sp, ink_rgba)
-    _draw_bass_clef(cr, left_margin + 19.0, bass_bot_y, line_sp, ink_rgba)
-
-    if not song or not song.notes:
-        cr.select_font_face('Serif', cairo.FONT_SLANT_ITALIC, cairo.FONT_WEIGHT_NORMAL)
-        cr.set_font_size(14.0)
-        cr.set_source_rgba(*muted_rgba)
-        cr.move_to(music_x0 + 20.0, (treble_bot_y + bass_top_y) * 0.5 + 5.0)
-        cr.show_text('Carga un archivo MIDI para ver la partitura sincronizada')
-        cr.restore()
-        return
-
-    # Indicación de compás (num / den) en ambos pentagramas
-    cr.select_font_face('Serif', cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
-    cr.set_font_size(line_sp * 1.85)
-    cr.set_source_rgba(*ink_rgba)
-    ts_x = left_margin + 44.0
-    for base_y in (treble_top_y, bass_top_y):
-        num_s = str(song.time_sig_num)
-        den_s = str(song.time_sig_den)
-        en = cr.text_extents(num_s)
-        ed = cr.text_extents(den_s)
-        cr.move_to(ts_x - en.width * 0.5, base_y + line_sp * 1.85)
-        cr.show_text(num_s)
-        cr.move_to(ts_x - ed.width * 0.5, base_y + line_sp * 3.85)
-        cr.show_text(den_s)
-
-    # Determinar bloque de compases visibles (4 compases por página)
-    measure_time_map = {m_num: m_t for m_num, m_t in song.measure_times}
-    m_cur = 1
-    for m_num, m_t in song.measure_times:
-        if m_num > song.total_measures:
-            break
-        if m_t <= visual_time + 1e-4:
-            m_cur = m_num
+        if is_parchment:
+            bg = cairo.LinearGradient(0, 0, 0, ih)
+            bg.add_color_stop_rgb(0.0, 0.965, 0.945, 0.895)
+            bg.add_color_stop_rgb(1.0, 0.925, 0.895, 0.825)
         else:
-            break
+            bg = cairo.LinearGradient(0, 0, 0, ih)
+            bg.add_color_stop_rgb(0.0, 0.032, 0.048, 0.082)
+            bg.add_color_stop_rgb(1.0, 0.048, 0.070, 0.115)
+        scr.set_source(bg)
+        scr.rectangle(0, 0, iw, ih)
+        scr.fill()
 
-    blk_start = ((m_cur - 1) // bars_per_system) * bars_per_system + 1
-    blk_end = min(song.total_measures, blk_start + bars_per_system - 1)
-    vis_bars = max(1, blk_end - blk_start + 1)
-    bar_w = music_w / float(bars_per_system)
+        top_sh = cairo.LinearGradient(0, 0, 0, 10.0)
+        top_sh.add_color_stop_rgba(0.0, 0.0, 0.0, 0.0, 0.34 if is_parchment else 0.55)
+        top_sh.add_color_stop_rgba(1.0, 0.0, 0.0, 0.0, 0.00)
+        scr.set_source(top_sh)
+        scr.rectangle(0, 0, iw, 10.0)
+        scr.fill()
 
-    # Dibujar divisores de compás, números y marca de bucle
-    for i in range(vis_bars):
-        m_num = blk_start + i
-        bx0 = music_x0 + i * bar_w
-        bx1 = bx0 + bar_w
+        line_sp = max(6.5, min(11.0, ih / 19.5))
+        staff_h = line_sp * 4.0
+        gap_h = line_sp * 4.6
+        total_sys_h = staff_h * 2.0 + gap_h
+        sys_top_y = (ih - total_sys_h) * 0.52
+        treble_top_y = sys_top_y
+        treble_bot_y = treble_top_y + staff_h
+        bass_top_y = treble_bot_y + gap_h
+        bass_bot_y = bass_top_y + staff_h
 
-        if loop_enabled and loop_start_bar <= m_num <= loop_end_bar:
-            cr.set_source_rgba(0.98, 0.78, 0.20, 0.14 if is_parchment else 0.12)
-            cr.rectangle(bx0, treble_top_y - 6.0, bar_w, (bass_bot_y - treble_top_y) + 12.0)
-            cr.fill()
-            cr.set_source_rgba(0.96, 0.72, 0.14, 0.85)
-            cr.set_line_width(2.0)
-            cr.move_to(bx0, treble_top_y - 6.0)
-            cr.line_to(bx1, treble_top_y - 6.0)
-            cr.stroke()
+        left_margin = 32.0
+        right_margin = iw - 24.0
+        header_w = 68.0
+        music_x0 = left_margin + header_w
+        music_w = max(80.0, right_margin - music_x0)
 
-        # Número de compás
-        cr.select_font_face('Sans', cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
-        cr.set_font_size(9.5)
-        cr.set_source_rgba(*bar_num_rgba)
-        cr.move_to(bx0 + 4.0, treble_top_y - 10.0)
-        cr.show_text(str(m_num))
+        scr.set_source_rgba(*staff_line_rgba)
+        scr.set_line_width(1.0)
+        for base_y in (treble_top_y, bass_top_y):
+            for i in range(5):
+                ly = base_y + i * line_sp
+                scr.move_to(left_margin, ly)
+                scr.line_to(right_margin, ly)
+                scr.stroke()
 
-        # Barra divisoria derecha del compás
-        cr.set_source_rgba(*ink_rgba)
-        is_final_bar = (m_num == song.total_measures)
-        cr.set_line_width(2.4 if is_final_bar else 1.1)
-        cr.move_to(bx1, treble_top_y)
-        cr.line_to(bx1, bass_bot_y)
-        cr.stroke()
-        if is_final_bar:
-            cr.set_line_width(1.0)
-            cr.move_to(bx1 - 4.5, treble_top_y)
-            cr.line_to(bx1 - 4.5, bass_bot_y)
-            cr.stroke()
+        scr.set_source_rgba(*ink_rgba)
+        scr.set_line_width(1.8)
+        scr.move_to(left_margin, treble_top_y)
+        scr.line_to(left_margin, bass_bot_y)
+        scr.stroke()
 
-    # Filtrar notas de los compases visibles y agrupar acordes por (compás, mano, instante)
-    beats_per_bar = max(0.5, song.time_sig_num * (4.0 / max(1, song.time_sig_den)))
-    vis_notes = [n for n in song.notes if blk_start <= n.measure <= blk_end]
+        _draw_brace(scr, left_margin - 6.0, treble_top_y, bass_bot_y, ink_rgba)
+        _draw_treble_clef(scr, left_margin + 20.0, treble_bot_y, line_sp, ink_rgba)
+        _draw_bass_clef(scr, left_margin + 19.0, bass_bot_y, line_sp, ink_rgba)
 
-    groups: List[List] = []
-    for n in vis_notes:
-        placed = False
-        for g in reversed(groups):
-            ref = g[0]
-            if ref.measure == n.measure and ref.hand == n.hand and abs(ref.start - n.start) <= 0.035:
-                g.append(n)
-                placed = True
-                break
-            if n.start - ref.start > 0.05:
-                break
-        if not placed:
-            groups.append([n])
+        cached_notes = []
+        bar_w = music_w / float(bars_per_system)
+        rx = line_sp * 0.58
+        ry = line_sp * 0.43
 
-    rx = line_sp * 0.58
-    ry = line_sp * 0.43
-    stem_len = line_sp * 3.15
-    col_l = theme['left']
-    col_r = theme['right']
+        if not song or not song.notes:
+            scr.select_font_face('Serif', cairo.FONT_SLANT_ITALIC, cairo.FONT_WEIGHT_NORMAL)
+            scr.set_font_size(14.0)
+            scr.set_source_rgba(*muted_rgba)
+            scr.move_to(music_x0 + 20.0, (treble_bot_y + bass_top_y) * 0.5 + 5.0)
+            scr.show_text('Carga un archivo MIDI para ver la partitura sincronizada')
+        else:
+            scr.select_font_face('Serif', cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
+            scr.set_font_size(line_sp * 1.85)
+            scr.set_source_rgba(*ink_rgba)
+            ts_x = left_margin + 44.0
+            for base_y in (treble_top_y, bass_top_y):
+                num_s = str(song.time_sig_num)
+                den_s = str(song.time_sig_den)
+                en = scr.text_extents(num_s)
+                ed = scr.text_extents(den_s)
+                scr.move_to(ts_x - en.width * 0.5, base_y + line_sp * 1.85)
+                scr.show_text(num_s)
+                scr.move_to(ts_x - ed.width * 0.5, base_y + line_sp * 3.85)
+                scr.show_text(den_s)
+
+            vis_bars = max(1, blk_end - blk_start + 1)
+            for i in range(vis_bars):
+                m_num = blk_start + i
+                bx0 = music_x0 + i * bar_w
+                bx1 = bx0 + bar_w
+
+                if loop_enabled and loop_start_bar <= m_num <= loop_end_bar:
+                    scr.set_source_rgba(0.98, 0.78, 0.20, 0.14 if is_parchment else 0.12)
+                    scr.rectangle(bx0, treble_top_y - 6.0, bar_w, (bass_bot_y - treble_top_y) + 12.0)
+                    scr.fill()
+                    scr.set_source_rgba(0.96, 0.72, 0.14, 0.85)
+                    scr.set_line_width(2.0)
+                    scr.move_to(bx0, treble_top_y - 6.0)
+                    scr.line_to(bx1, treble_top_y - 6.0)
+                    scr.stroke()
+
+                scr.select_font_face('Sans', cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
+                scr.set_font_size(9.5)
+                scr.set_source_rgba(*bar_num_rgba)
+                scr.move_to(bx0 + 4.0, treble_top_y - 10.0)
+                scr.show_text(str(m_num))
+
+                scr.set_source_rgba(*ink_rgba)
+                is_final_bar = (m_num == song.total_measures)
+                scr.set_line_width(2.4 if is_final_bar else 1.1)
+                scr.move_to(bx1, treble_top_y)
+                scr.line_to(bx1, bass_bot_y)
+                scr.stroke()
+                if is_final_bar:
+                    scr.set_line_width(1.0)
+                    scr.move_to(bx1 - 4.5, treble_top_y)
+                    scr.line_to(bx1 - 4.5, bass_bot_y)
+                    scr.stroke()
+
+            beats_per_bar = max(0.5, song.time_sig_num * (4.0 / max(1, song.time_sig_den)))
+            i0 = bisect_left(note_measures, blk_start)
+            i1 = bisect_right(note_measures, blk_end)
+            vis_notes = song.notes[i0:i1]
+
+            groups: List[List] = []
+            for n in vis_notes:
+                placed = False
+                for g in reversed(groups):
+                    ref = g[0]
+                    if ref.measure == n.measure and ref.hand == n.hand and abs(ref.start - n.start) <= 0.035:
+                        g.append(n)
+                        placed = True
+                        break
+                    if n.start - ref.start > 0.05:
+                        break
+                if not placed:
+                    groups.append([n])
+
+            stem_len = line_sp * 3.15
+            col_l = theme['left']
+            col_r = theme['right']
+
+            for g in groups:
+                g.sort(key=lambda item: item.pitch)
+                ref = g[0]
+                bar_idx = ref.measure - blk_start
+                bx0 = music_x0 + bar_idx * bar_w
+                inner_pad = min(22.0, bar_w * 0.11)
+                usable_bar_w = max(20.0, bar_w - inner_pad * 1.65)
+                beat_frac = max(0.0, min(0.96, ref.beat_in_measure / beats_per_bar))
+                nx_base = bx0 + inner_pad + beat_frac * usable_bar_w
+
+                is_treble = (ref.hand == 'right')
+                b_step = TREBLE_BOTTOM_STEP if is_treble else BASS_BOTTOM_STEP
+                t_step = TREBLE_TOP_STEP if is_treble else BASS_TOP_STEP
+                b_y = treble_bot_y if is_treble else bass_bot_y
+                mid_step = b_step + 4
+
+                activo = (hand_filter == 'both' or ref.hand == hand_filter)
+                hand_rgb = col_l if ref.hand == 'left' else col_r
+
+                steps_info = []
+                for n in g:
+                    st, sharp = midi_to_diatonic(n.pitch)
+                    ny = _step_to_y(st, b_step, b_y, line_sp)
+                    steps_info.append((n, st, sharp, ny))
+
+                avg_step = sum(s[1] for s in steps_info) / float(len(steps_info))
+                stem_up = (avg_step < mid_step)
+
+                dur_b = max(n.duration_beats for n in g)
+                is_whole = dur_b >= 3.25
+                is_hollow = dur_b >= 1.50
+                flag_count = 0 if dur_b >= 0.75 else (1 if dur_b >= 0.35 else 2)
+
+                if not is_whole:
+                    y_low = max(s[3] for s in steps_info)
+                    y_high = min(s[3] for s in steps_info)
+                    sx = nx_base + rx * 0.88 if stem_up else nx_base - rx * 0.88
+                    sy_start = y_low if stem_up else y_high
+                    sy_tip = (y_high - stem_len) if stem_up else (y_low + stem_len)
+
+                    if is_parchment:
+                        stem_rgba = (*ink_rgba[:3], 0.85 if activo else 0.25)
+                    else:
+                        stem_rgba = (*hand_rgb, 0.88 if activo else 0.22)
+                    scr.set_source_rgba(*stem_rgba)
+                    scr.set_line_width(1.35)
+                    scr.move_to(sx, sy_start)
+                    scr.line_to(sx, sy_tip)
+                    scr.stroke()
+
+                    if flag_count > 0:
+                        _draw_flags(scr, sx, sy_tip, stem_up, flag_count, line_sp, stem_rgba)
+
+                prev_step = None
+                for n, st, sharp, ny in steps_info:
+                    offset_x = 0.0
+                    if prev_step is not None and abs(st - prev_step) <= 1:
+                        offset_x = (rx * 1.85) if stem_up else (-rx * 1.85)
+                    prev_step = st
+                    nx = nx_base + offset_x
+
+                    _draw_ledger_lines(scr, nx, st, b_step, t_step, b_y, line_sp, rx, staff_line_rgba)
+
+                    if is_parchment:
+                        if activo:
+                            fill_rgba = (
+                                ink_rgba[0] * 0.72 + hand_rgb[0] * 0.28,
+                                ink_rgba[1] * 0.72 + hand_rgb[1] * 0.28,
+                                ink_rgba[2] * 0.72 + hand_rgb[2] * 0.28,
+                                0.96,
+                            )
+                        else:
+                            fill_rgba = (0.45, 0.42, 0.38, 0.28)
+                    else:
+                        fill_rgba = (*hand_rgb, 0.92 if activo else 0.22)
+
+                    if sharp:
+                        scr.select_font_face('Sans', cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
+                        scr.set_font_size(line_sp * 1.35)
+                        scr.set_source_rgba(*fill_rgba)
+                        scr.move_to(nx - rx * 2.55, ny + line_sp * 0.42)
+                        scr.show_text('♯')
+
+                    _draw_notehead(scr, nx, ny, rx, ry, is_hollow, fill_rgba, fill_rgba, None)
+                    cached_notes.append((n, nx, ny, is_hollow, activo, hand_rgb))
+
+        _STAFF_SYS_CACHE['key'] = cache_key
+        _STAFF_SYS_CACHE['surface'] = surf
+        _STAFF_SYS_CACHE['notes'] = cached_notes
+        _STAFF_SYS_CACHE['geom'] = (music_x0, bar_w, treble_top_y, bass_bot_y, rx, ry)
+
+    cr.save()
+    cr.rectangle(x, y, iw, ih)
+    cr.clip()
+
+    # Blit instantáneo del sistema cacheado
+    cr.set_source_surface(_STAFF_SYS_CACHE['surface'], x, y)
+    cr.paint()
+
+    music_x0, bar_w, treble_top_y, bass_bot_y, rx, ry = _STAFF_SYS_CACHE['geom']
     col_hit = theme['hit']
 
-    for g in groups:
-        g.sort(key=lambda item: item.pitch)
-        ref = g[0]
-        bar_idx = ref.measure - blk_start
-        bx0 = music_x0 + bar_idx * bar_w
-        inner_pad = min(22.0, bar_w * 0.11)
-        usable_bar_w = max(20.0, bar_w - inner_pad * 1.65)
-        beat_frac = max(0.0, min(0.96, ref.beat_in_measure / beats_per_bar))
-        nx_base = bx0 + inner_pad + beat_frac * usable_bar_w
-
-        is_treble = (ref.hand == 'right')
-        b_step = TREBLE_BOTTOM_STEP if is_treble else BASS_BOTTOM_STEP
-        t_step = TREBLE_TOP_STEP if is_treble else BASS_TOP_STEP
-        b_y = treble_bot_y if is_treble else bass_bot_y
-        mid_step = b_step + 4  # 3ra línea del pentagrama
-
-        activo = (hand_filter == 'both' or ref.hand == hand_filter)
-        hand_rgb = col_l if ref.hand == 'left' else col_r
-
-        # Decidir dirección de la plica según la altura promedio del acorde
-        steps_info = []
-        for n in g:
-            st, sharp = midi_to_diatonic(n.pitch)
-            ny = _step_to_y(st, b_step, b_y, line_sp)
-            steps_info.append((n, st, sharp, ny))
-
-        avg_step = sum(s[1] for s in steps_info) / float(len(steps_info))
-        stem_up = (avg_step < mid_step)
-
-        # Figura rítmica por duración promedio del grupo
-        dur_b = max(n.duration_beats for n in g)
-        is_whole = dur_b >= 3.25
-        is_hollow = dur_b >= 1.50
-        flag_count = 0 if dur_b >= 0.75 else (1 if dur_b >= 0.35 else 2)
-
-        # Plica compartida del acorde
-        if not is_whole:
-            y_low = max(s[3] for s in steps_info)
-            y_high = min(s[3] for s in steps_info)
-            sx = nx_base + rx * 0.88 if stem_up else nx_base - rx * 0.88
-            sy_start = y_low if stem_up else y_high
-            sy_tip = (y_high - stem_len) if stem_up else (y_low + stem_len)
-
-            if is_parchment:
-                stem_rgba = (*ink_rgba[:3], 0.85 if activo else 0.25)
-            else:
-                stem_rgba = (*hand_rgb, 0.88 if activo else 0.22)
-            cr.set_source_rgba(*stem_rgba)
-            cr.set_line_width(1.35)
-            cr.move_to(sx, sy_start)
-            cr.line_to(sx, sy_tip)
-            cr.stroke()
-
-            if flag_count > 0:
-                _draw_flags(cr, sx, sy_tip, stem_up, flag_count, line_sp, stem_rgba)
-
-        # Dibujar cada cabeza de nota, líneas adicionales y sostenidos
-        prev_step = None
-        for n, st, sharp, ny in steps_info:
-            offset_x = 0.0
-            if prev_step is not None and abs(st - prev_step) <= 1:
-                offset_x = (rx * 1.85) if stem_up else (-rx * 1.85)
-            prev_step = st
-            nx = nx_base + offset_x
-
-            is_now = (n.start - 0.04 <= visual_time <= n.end + 0.03)
-            is_tgt = (n.pitch in target_notes and abs(n.start - visual_time) <= 0.12)
-            is_pressed = (n.pitch in pressed_notes and is_now)
-
-            _draw_ledger_lines(cr, nx, st, b_step, t_step, b_y, line_sp, rx, staff_line_rgba)
-
-            if is_pressed or is_tgt:
-                fill_rgba = (*col_hit, 1.0) if not is_parchment else (0.85, 0.48, 0.08, 1.0)
-                stroke_rgba = fill_rgba
-                glow_rgba = (*playhead_glow, 0.32)
-            elif is_now and activo:
-                fill_rgba = (*hand_rgb, 1.0)
-                stroke_rgba = fill_rgba
-                glow_rgba = (*hand_rgb, 0.28)
-            elif is_parchment:
-                if activo:
-                    # Tinta clásica con ligero tinte según mano para facilitar aprendizaje
-                    fill_rgba = (
-                        ink_rgba[0] * 0.72 + hand_rgb[0] * 0.28,
-                        ink_rgba[1] * 0.72 + hand_rgb[1] * 0.28,
-                        ink_rgba[2] * 0.72 + hand_rgb[2] * 0.28,
-                        0.96,
-                    )
-                else:
-                    fill_rgba = (0.45, 0.42, 0.38, 0.28)
-                stroke_rgba = fill_rgba
-                glow_rgba = None
-            else:
-                fill_rgba = (*hand_rgb, 0.92 if activo else 0.22)
-                stroke_rgba = fill_rgba
-                glow_rgba = None
-
-            if sharp:
-                cr.select_font_face('Sans', cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
-                cr.set_font_size(line_sp * 1.35)
-                cr.set_source_rgba(*fill_rgba)
-                cr.move_to(nx - rx * 2.55, ny + line_sp * 0.42)
-                cr.show_text('♯')
-
-            _draw_notehead(cr, nx, ny, rx, ry, is_hollow, fill_rgba, stroke_rgba, glow_rgba)
+    # Sobredibujar solo las notas activas / objetivo / pulsadas en el instante actual
+    for n, nx, ny, is_hollow, activo, hand_rgb in _STAFF_SYS_CACHE['notes']:
+        is_now = (n.start - 0.04 <= visual_time <= n.end + 0.03)
+        is_tgt = (n.pitch in target_notes and abs(n.start - visual_time) <= 0.12)
+        is_pressed = (n.pitch in pressed_notes and is_now)
+        if not (is_pressed or is_tgt or (is_now and activo)):
+            continue
+        if is_pressed or is_tgt:
+            fill_rgba = (*col_hit, 1.0) if not is_parchment else (0.85, 0.48, 0.08, 1.0)
+            glow_rgba = (*playhead_glow, 0.34)
+        else:
+            fill_rgba = (*hand_rgb, 1.0)
+            glow_rgba = (*hand_rgb, 0.28)
+        _draw_notehead(cr, x + nx, y + ny, rx, ry, is_hollow, fill_rgba, fill_rgba, glow_rgba)
 
     # Cursor luminoso vertical (Playhead) sincronizado con visual_time
-    if blk_start <= m_cur <= blk_end:
+    if song and song.notes and blk_start <= m_cur <= blk_end:
         t0 = measure_time_map.get(m_cur, 0.0)
         t1 = measure_time_map.get(m_cur + 1, song.duration)
         bar_dur = max(0.05, t1 - t0)
         frac_bar = max(0.0, min(1.0, (visual_time - t0) / bar_dur))
 
         bar_idx = m_cur - blk_start
-        bx0 = music_x0 + bar_idx * bar_w
+        bx0 = x + music_x0 + bar_idx * bar_w
         inner_pad = min(22.0, bar_w * 0.11)
         usable_bar_w = max(20.0, bar_w - inner_pad * 1.65)
         px = bx0 + inner_pad + frac_bar * usable_bar_w
 
-        py_top = treble_top_y - 16.0
-        py_bot = bass_bot_y + 16.0
+        py_top = y + treble_top_y - 16.0
+        py_bot = y + bass_bot_y + 16.0
 
-        # Haz luminoso suave
         glow_w = 18.0
         pg = cairo.LinearGradient(px - glow_w, 0, px + glow_w, 0)
         pg.add_color_stop_rgba(0.0, *playhead_glow, 0.00)
@@ -555,14 +591,12 @@ def draw_grand_staff(
         cr.rectangle(px - glow_w, py_top, glow_w * 2.0, py_bot - py_top)
         cr.fill()
 
-        # Línea central del cursor
         cr.set_source_rgba(*playhead_core)
         cr.set_line_width(2.0)
         cr.move_to(px, py_top)
         cr.line_to(px, py_bot)
         cr.stroke()
 
-        # Rombos decorativos en los extremos (estilo domos.jpg)
         for dy_end in (py_top, py_bot):
             cr.new_path()
             cr.move_to(px, dy_end - 4.0)

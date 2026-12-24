@@ -1,23 +1,144 @@
-"""Sintetizador ligero de piano para PC (numpy + paplay) con reloj sincronizado."""
+"""Motor de audio PC: puente ctypes a Rust (cpal + synth/SF2) con fallback a paplay."""
 
+import ctypes
 import subprocess
 import threading
-from typing import Dict, List
+from pathlib import Path
+from typing import Dict, List, Optional
 import numpy as np
+
+BASE_DIR = Path(__file__).resolve().parent
+
+
+def _buscar_lib_rust() -> Optional[Path]:
+    candidatos = [
+        BASE_DIR / 'libpiano_audio_rs.so',
+        BASE_DIR / 'piano_audio_rs' / 'target' / 'release' / 'libpiano_audio_rs.so',
+    ]
+    for c in candidatos:
+        if c.is_file():
+            return c
+    return None
+
+
+def _buscar_soundfont() -> Optional[Path]:
+    carpetas = [
+        BASE_DIR / 'soundfonts',
+        Path.home() / '.local' / 'share' / 'piano-neon',
+        Path('/usr/share/sounds/sf2'),
+    ]
+    for carp in carpetas:
+        if not carp.is_dir():
+            continue
+        sf2s = sorted(carp.glob('*.sf2'))
+        if sf2s:
+            return sf2s[0]
+    return None
+
+
+class RustAudioSynth:
+    """Wrapper ctypes de baja latencia sobre libpiano_audio_rs.so (cpal + synth/SF2)."""
+
+    def __init__(self, lib_path: Path):
+        self._lib = ctypes.CDLL(str(lib_path))
+        self._lib.piano_audio_new.restype = ctypes.c_void_p
+        self._lib.piano_audio_free.argtypes = [ctypes.c_void_p]
+        self._lib.piano_audio_start.argtypes = [ctypes.c_void_p]
+        self._lib.piano_audio_start.restype = ctypes.c_int
+        self._lib.piano_audio_stop.argtypes = [ctypes.c_void_p]
+        self._lib.piano_audio_note_on.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
+        self._lib.piano_audio_note_off.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        self._lib.piano_audio_set_sustain.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        self._lib.piano_audio_play_click.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        self._lib.piano_audio_all_notes_off.argtypes = [ctypes.c_void_p]
+        self._lib.piano_audio_load_sf2.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+        self._lib.piano_audio_load_sf2.restype = ctypes.c_int
+        self._lib.piano_audio_has_sf2.argtypes = [ctypes.c_void_p]
+        self._lib.piano_audio_has_sf2.restype = ctypes.c_int
+
+        self._ptr = self._lib.piano_audio_new()
+        if not self._ptr:
+            raise RuntimeError('No se pudo inicializar PianoAudioEngine en Rust')
+        self.running = False
+        self.sf2_name: Optional[str] = None
+
+        sf2 = _buscar_soundfont()
+        if sf2 is not None:
+            self.load_soundfont(sf2)
+
+    @property
+    def backend_name(self) -> str:
+        if self.sf2_name:
+            return f'Rust · SF2 ({self.sf2_name})'
+        return 'Rust · cpal (baja latencia)'
+
+    def load_soundfont(self, path: Path) -> bool:
+        if not self._ptr:
+            return False
+        ok = bool(self._lib.piano_audio_load_sf2(self._ptr, str(path).encode('utf-8')))
+        if ok:
+            self.sf2_name = Path(path).stem
+        return ok
+
+    def start(self):
+        if self.running or not self._ptr:
+            return
+        if self._lib.piano_audio_start(self._ptr):
+            self.running = True
+
+    def note_on(self, pitch: int, velocity: int = 80):
+        if not self._ptr:
+            return
+        if not self.running:
+            self.start()
+        self._lib.piano_audio_note_on(self._ptr, int(pitch), int(velocity))
+
+    def note_off(self, pitch: int):
+        if self._ptr:
+            self._lib.piano_audio_note_off(self._ptr, int(pitch))
+
+    def set_sustain(self, down: bool):
+        if self._ptr:
+            self._lib.piano_audio_set_sustain(self._ptr, 1 if down else 0)
+
+    def play_click(self, accent: bool = False):
+        if not self._ptr:
+            return
+        if not self.running:
+            self.start()
+        self._lib.piano_audio_play_click(self._ptr, 1 if accent else 0)
+
+    def all_notes_off(self):
+        if self._ptr:
+            self._lib.piano_audio_all_notes_off(self._ptr)
+
+    def stop(self):
+        if self._ptr:
+            self._lib.piano_audio_stop(self._ptr)
+            self._lib.piano_audio_free(self._ptr)
+            self._ptr = None
+        self.running = False
 
 
 class PianoSynthPC:
+    """Sintetizador fallback en Python (numpy + paplay) si no existe libpiano_audio_rs.so."""
+
     def __init__(self, sample_rate: int = 44100, block_size: int = 256):
         self.sr = sample_rate
         self.block_size = block_size
         self.active: Dict[int, list] = {}  # pitch -> [phase, amp, released]
         self.clicks: List[list] = []       # [samples_f32, offset]
+        self.sustain_down = False
         self.lock = threading.Lock()
         self.running = False
         self.proc = None
         self.thread = None
         self._click_accent = self._build_click_wave(freq=1320.0, dur=0.020, amp=0.36)
         self._click_beat = self._build_click_wave(freq=880.0, dur=0.017, amp=0.25)
+
+    @property
+    def backend_name(self) -> str:
+        return 'Python · paplay (fallback)'
 
     def _build_click_wave(self, freq: float, dur: float, amp: float) -> np.ndarray:
         n = max(1, int(self.sr * dur))
@@ -50,8 +171,16 @@ class PianoSynthPC:
 
     def note_off(self, pitch: int):
         with self.lock:
-            if pitch in self.active:
+            if pitch in self.active and not self.sustain_down:
                 self.active[pitch][2] = True
+
+    def set_sustain(self, down: bool):
+        with self.lock:
+            was_down = self.sustain_down
+            self.sustain_down = down
+            if was_down and not down:
+                for state in self.active.values():
+                    state[2] = True
 
     def play_click(self, accent: bool = False):
         """Dispara un clic seco de metrónomo (acento en tiempo 1 o pulso normal)."""
@@ -124,3 +253,14 @@ class PianoSynthPC:
                 self.proc.stdin.flush()
             except Exception:
                 break
+
+
+def crear_sintetizador_pc():
+    """Carga el motor nativo en Rust si está compilado; si no, usa PianoSynthPC."""
+    lib = _buscar_lib_rust()
+    if lib is not None:
+        try:
+            return RustAudioSynth(lib)
+        except Exception:
+            pass
+    return PianoSynthPC()
