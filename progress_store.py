@@ -30,6 +30,7 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
     'reverb_pct': 28,
     'roll_lookahead': 3.0,
     'auto_fit_range': False,
+    'vertical_mode': False,
 }
 
 

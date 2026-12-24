@@ -493,6 +493,9 @@ class PianoPracticaApp(Gtk.Window):
         self.roll_opacity: float = float(self.settings.get('roll_opacity', 1.0))
         self.roll_lookahead: float = max(1.5, min(5.0, float(self.settings.get('roll_lookahead', 3.0))))
         self.auto_fit_range: bool = bool(self.settings.get('auto_fit_range', False))
+        self.vertical_mode: bool = bool(self.settings.get('vertical_mode', False))
+        self.stream_clean_mode: bool = False
+        self._is_portrait_win: bool = False
         self._syncing_zoom_ui: bool = False
         self.spanish_names = bool(self.settings.get('spanish_names', False))
         saved_spd = max(25, min(120, int(self.settings.get('speed_pct', 100))))
@@ -583,6 +586,7 @@ class PianoPracticaApp(Gtk.Window):
 
         topbar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         topbar.set_name('topbar')
+        self.topbar = topbar
         root.pack_start(topbar, False, False, 0)
 
         # Botón de canción actual -> abre la Biblioteca de Tarjetas + Preview
@@ -1293,6 +1297,29 @@ class PianoPracticaApp(Gtk.Window):
         sec_zoom.pack_start(self.chk_auto_fit, False, False, 0)
         tab_vis.pack_start(sec_zoom, False, False, 0)
 
+        sec_vert = self._crear_seccion_drawer('Modo Vertical y Stream 9:16')
+        self.chk_vertical = Gtk.CheckButton(label='📱 Modo Vertical (teclado lateral · V)')
+        self.chk_vertical.set_tooltip_text(
+            'Coloca el teclado en el borde izquierdo (de graves abajo a agudos arriba) y las notas fluyen de derecha a izquierda'
+        )
+        self.chk_vertical.set_active(self.vertical_mode)
+        self.chk_vertical.connect('toggled', self.on_vertical_mode_toggled)
+        sec_vert.pack_start(self.chk_vertical, False, False, 0)
+
+        self.chk_stream_clean = Gtk.CheckButton(label='🎬 Modo Stream limpio (ocultar barras · H)')
+        self.chk_stream_clean.set_tooltip_text(
+            'Oculta la barra superior y la línea de tiempo para grabar o transmitir limpio (pulsa H o Esc para volver)'
+        )
+        self.chk_stream_clean.set_active(False)
+        self.chk_stream_clean.connect('toggled', self.on_stream_clean_toggled)
+        sec_vert.pack_start(self.chk_stream_clean, False, False, 0)
+
+        self.btn_aspect_916 = Gtk.Button(label='📐 Ventana 9:16 (540×960)')
+        self.btn_aspect_916.set_tooltip_text('Cambia la ventana entre formato vertical 9:16 para Shorts/Stream y horizontal 16:9')
+        self.btn_aspect_916.connect('clicked', self.on_toggle_aspect_916)
+        sec_vert.pack_start(self.btn_aspect_916, False, False, 0)
+        tab_vis.pack_start(sec_vert, False, False, 0)
+
         sec_lay = self._crear_seccion_drawer('Distribución de paneles')
         btn_reset_layout = Gtk.Button(label='↕ Restablecer tamaños de paneles')
         btn_reset_layout.set_tooltip_text('Restaura las alturas del Piano Roll, teclado y partitura, y el ancho de la biblioteca')
@@ -1448,6 +1475,59 @@ class PianoPracticaApp(Gtk.Window):
         self.audio_volume = int(round(scale.get_value()))
         self.pc_synth.set_volume(self.audio_volume / 100.0)
         self._guardar_preferencias()
+
+    def on_vertical_mode_toggled(self, btn):
+        self.vertical_mode = btn.get_active()
+        self._kb_cache = None
+        self._kb_cache_key = ()
+        self._bg_cache = None
+        self._bg_cache_key = ('', 0, 0)
+        self._canvas_drag_split = None
+        self._canvas_hover_split = None
+        self._set_canvas_cursor(None)
+        self.hit_effects.clear()
+        self.canvas.queue_draw()
+        self._guardar_preferencias()
+        if self.vertical_mode:
+            self._show_toast('📱 Modo Vertical activo (teclado lateral · notas → izquierda)', (0.35, 0.88, 1.0))
+        else:
+            self._show_toast('🎹 Modo Horizontal clásico activo', (0.75, 0.82, 0.92))
+
+    def on_stream_clean_toggled(self, btn):
+        self._set_stream_clean(btn.get_active())
+
+    def _set_stream_clean(self, active: bool):
+        self.stream_clean_mode = bool(active)
+        if hasattr(self, 'chk_stream_clean') and self.chk_stream_clean.get_active() != self.stream_clean_mode:
+            self.chk_stream_clean.set_active(self.stream_clean_mode)
+        if self.stream_clean_mode:
+            if hasattr(self, 'btn_opts') and self.btn_opts.get_active():
+                self.btn_opts.set_active(False)
+            if hasattr(self, 'btn_library') and self.btn_library.get_active():
+                self.btn_library.set_active(False)
+            self.topbar.set_visible(False)
+            self.timeline.set_visible(False)
+            self._show_toast('🎬 Modo Stream limpio (pulsa H o Esc para restaurar barras)', (0.35, 0.92, 0.72))
+        else:
+            self.topbar.set_visible(True)
+            self.timeline.set_visible(True)
+        self.canvas.queue_draw()
+
+    def on_toggle_aspect_916(self, _btn=None):
+        self._is_portrait_win = not self._is_portrait_win
+        if self._is_portrait_win:
+            self.unmaximize()
+            self.resize(540, 960)
+            if not self.vertical_mode and hasattr(self, 'chk_vertical'):
+                self.chk_vertical.set_active(True)
+            if hasattr(self, 'btn_aspect_916'):
+                self.btn_aspect_916.set_label('🖥 Restaurar ventana 16:9 (1280×780)')
+            self._show_toast('📐 Ventana ajustada a 9:16 (540×960)', (0.35, 0.88, 1.0))
+        else:
+            self.resize(1280, 780)
+            if hasattr(self, 'btn_aspect_916'):
+                self.btn_aspect_916.set_label('📐 Ventana 9:16 (540×960)')
+            self._show_toast('🖥 Ventana restaurada a 1280×780', (0.75, 0.82, 0.92))
 
     def on_lookahead_changed(self, scale):
         if self._syncing_zoom_ui:
@@ -1719,15 +1799,24 @@ class PianoPracticaApp(Gtk.Window):
     def _spawn_hit_effect(self, pitch: int, color: Tuple[float, float, float]):
         if pitch not in self.key_rects:
             return
-        kx, ky, kw, _ = self.key_rects[pitch]
+        kx, ky, kw, kh = self.key_rects[pitch]
         sparks = []
-        for _ in range(16):
-            dx = random.uniform(-kw * 0.45, kw * 0.45)
-            vx = random.uniform(-45.0, 45.0)
-            vy = random.uniform(-240.0, -70.0)
-            sz = random.uniform(1.8, 3.8)
-            sparks.append((dx, vx, vy, sz))
-        self.hit_effects.append(HitEffect(x=kx + kw / 2.0, y=ky, w=kw, color=color, sparks=sparks))
+        if self.vertical_mode:
+            for _ in range(14):
+                dy = random.uniform(-kh * 0.42, kh * 0.42)
+                vx = random.uniform(75.0, 240.0)
+                vy = random.uniform(-42.0, 42.0)
+                sz = random.uniform(1.8, 3.6)
+                sparks.append((dy, vx, vy, sz))
+            self.hit_effects.append(HitEffect(x=kx + kw, y=ky + kh / 2.0, w=kh, color=color, sparks=sparks))
+        else:
+            for _ in range(16):
+                dx = random.uniform(-kw * 0.45, kw * 0.45)
+                vx = random.uniform(-45.0, 45.0)
+                vy = random.uniform(-240.0, -70.0)
+                sz = random.uniform(1.8, 3.8)
+                sparks.append((dx, vx, vy, sz))
+            self.hit_effects.append(HitEffect(x=kx + kw / 2.0, y=ky, w=kw, color=color, sparks=sparks))
 
     def _procesar_nota_pulsada(self, pitch: int):
         col_default = self._theme_col('right') if pitch >= 60 else self._theme_col('left')
@@ -2480,13 +2569,525 @@ class PianoPracticaApp(Gtk.Window):
             cr.set_source_rgba(0.60, 0.70, 0.84, 0.30)
         cr.fill()
 
+    def _draw_shortcuts_overlay(self, cr: cairo.Context, w: float, h: float):
+        """Dibuja la ventana flotante de atajos de teclado."""
+        cr.set_source_rgba(0.01, 0.02, 0.05, 0.68)
+        cr.rectangle(0, 0, w, h)
+        cr.fill()
+        sw, sh = min(560.0, w - 40.0), min(340.0, h - 40.0)
+        sx, sy = (w - sw) / 2.0, (h - sh) / 2.0
+        rounded_rect(cr, sx, sy, sw, sh, 16.0)
+        cr.set_source_rgba(0.05, 0.08, 0.14, 0.96)
+        cr.fill_preserve()
+        cr.set_source_rgba(0.22, 0.74, 0.97, 0.88)
+        cr.set_line_width(2.0)
+        cr.stroke()
+        cr.select_font_face('Sans', cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
+        cr.set_font_size(16.0)
+        cr.set_source_rgb(0.96, 0.98, 1.0)
+        cr.move_to(sx + 24.0, sy + 34.0)
+        cr.show_text('Atajos de Teclado · Piano Neón')
+        cr.set_font_size(11.0)
+        cr.set_source_rgba(0.58, 0.64, 0.74, 0.95)
+        cr.move_to(sx + sw - 120.0, sy + 32.0)
+        cr.show_text('Esc / ? cerrar')
+        left_col = [
+            ('Espacio', 'Iniciar / Pausar'),
+            ('R', 'Reiniciar canción'),
+            ('1 / 2 / 3', 'Práctica / Normal / Demo'),
+            ('L', 'Activar / desactivar bucle'),
+            ('← / →', 'Saltar 1 compás (Shift = 4)'),
+            ('+ / -', 'Subir / bajar velocidad'),
+            ('B', 'Abrir / cerrar Biblioteca'),
+        ]
+        right_col = [
+            ('T', 'Cambiar tema visual'),
+            ('H / V', 'Stream limpio / Vertical'),
+            ('P', 'Mostrar / ocultar Partitura'),
+            ('G', 'Estilo Pergamino / Oscura'),
+            ('M', 'Metrónomo y cuenta atrás'),
+            ('F', 'Mano fantasma (1 mano)'),
+            ('D', 'Bucle en compases difíciles'),
+        ]
+        for col_i, items in enumerate((left_col, right_col)):
+            cx_col = sx + 24.0 + col_i * (sw / 2.0 - 8.0)
+            for row_i, (k_txt, d_txt) in enumerate(items):
+                ry = sy + 66.0 + row_i * 36.0
+                rounded_rect(cr, cx_col, ry - 15.0, 68.0, 22.0, 6.0)
+                cr.set_source_rgba(0.12, 0.18, 0.28, 0.95)
+                cr.fill_preserve()
+                cr.set_source_rgba(0.30, 0.45, 0.65, 0.75)
+                cr.set_line_width(1.0)
+                cr.stroke()
+                cr.select_font_face('Sans', cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
+                cr.set_font_size(10.5)
+                ek = cr.text_extents(k_txt)
+                cr.set_source_rgb(0.38, 0.88, 1.0)
+                cr.move_to(cx_col + (68.0 - ek.width) / 2.0, ry)
+                cr.show_text(k_txt)
+                cr.select_font_face('Sans', cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_NORMAL)
+                cr.set_font_size(11.5)
+                cr.set_source_rgb(0.86, 0.90, 0.96)
+                cr.move_to(cx_col + 78.0, ry)
+                cr.show_text(d_txt)
+
+    def _draw_vertical_mode(self, cr: cairo.Context, w: int, h: int, theme: dict):
+        """Renderiza el piano en modo vertical 9:16 (teclado en el borde izquierdo, notas derecha → izquierda)."""
+        kb_w = max(94.0, min(168.0, w * 0.24))
+        roll_x = kb_w
+        roll_w = max(100.0, float(w) - kb_w)
+
+        bg_surf = self._ensure_bg_cache(w, h)
+        cr.set_source_surface(bg_surf, 0, 0)
+        cr.paint()
+
+        # Pulso suave de la corona del eclipse centrado en el área de notas
+        if self.theme_id == 'eclipse' and roll_w >= 140:
+            cx_e = roll_x + roll_w * 0.56
+            cy_e = h * 0.28
+            er_e = max(24.0, min(roll_w * 0.14, h * 0.09))
+            breath = 0.5 + 0.5 * math.sin(self._anim_clock * 2.1)
+            energy = min(1.0, len(self.pressed_notes) * 0.16)
+            pulse_a = 0.05 + 0.07 * breath + 0.14 * energy
+            p_rad = cairo.RadialGradient(cx_e, cy_e, er_e * 0.85, cx_e, cy_e, er_e * (2.6 + 0.45 * energy))
+            p_rad.add_color_stop_rgba(0.0, 1.00, 0.86, 0.42, pulse_a)
+            p_rad.add_color_stop_rgba(0.45, 0.98, 0.56, 0.14, pulse_a * 0.45)
+            p_rad.add_color_stop_rgba(1.0, 0.0, 0.0, 0.0, 0.0)
+            cr.set_source(p_rad)
+            cr.rectangle(roll_x, 0, roll_w, h)
+            cr.fill()
+
+        # Visualizador de espectro sutil en la parte superior del área de notas
+        if roll_w >= 160 and any(v > 0.02 for v in self._viz_bars):
+            vw = min(200.0, roll_w * 0.52)
+            vx0 = roll_x + (roll_w - vw) * 0.5
+            vy_base = 34.0
+            bar_step = vw / 16.0
+            ar, ag, ab = theme['right']
+            for bi, val in enumerate(self._viz_bars):
+                bh_v = max(2.0, val * 20.0)
+                bx_v = vx0 + bi * bar_step + 2.0
+                bw_v = max(3.0, bar_step - 4.0)
+                rounded_rect(cr, bx_v, vy_base - bh_v, bw_v, bh_v, 2.0)
+                cr.set_source_rgba(ar, ag, ab, 0.20 + 0.55 * val)
+                cr.fill()
+
+        # Geometría del teclado vertical en el borde izquierdo (graves abajo, agudos arriba)
+        vis_min, vis_max = self._rango_visible()
+        white_notes = [n for n in range(vis_min, vis_max + 1) if not is_black(n)]
+        white_h = h / max(1, len(white_notes))
+        self.key_rects.clear()
+
+        y_map = {}
+        for idx, n in enumerate(white_notes):
+            ky = h - (idx + 1) * white_h
+            y_map[n] = (ky, white_h)
+            self.key_rects[n] = (0.0, ky, kb_w, white_h)
+
+        black_w = kb_w * 0.62
+        black_h = white_h * 0.62
+        for n in range(vis_min, vis_max + 1):
+            if is_black(n):
+                prev_y, _ = y_map.get(n - 1, (h - white_h, white_h))
+                by = prev_y - black_h / 2.0
+                self.key_rects[n] = (0.0, by, black_w, black_h)
+
+        # Guías horizontales de octava (C) sobre el área de notas
+        cr.set_line_width(1.0)
+        for n in white_notes:
+            if n % 12 == 0:
+                ky, _ = y_map[n]
+                cr.set_source_rgba(1, 1, 1, 0.055)
+                cr.move_to(roll_x, ky + white_h)
+                cr.line_to(w, ky + white_h)
+                cr.stroke()
+
+        lookahead = self.roll_lookahead
+        px_per_sec = roll_w / lookahead
+        t_view = self.visual_time
+
+        # Líneas verticales de compás desplazándose de derecha a izquierda
+        if self.song:
+            cr.select_font_face('Sans', cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
+            cr.set_font_size(10)
+            for m_num, m_time in self.song.measure_times:
+                if t_view - 0.1 <= m_time <= t_view + lookahead:
+                    x_m = roll_x + (m_time - t_view) * px_per_sec
+                    cr.set_source_rgba(1, 1, 1, 0.065)
+                    cr.set_line_width(1.0)
+                    cr.move_to(x_m, 0)
+                    cr.line_to(x_m, h)
+                    cr.stroke()
+                    cr.set_source_rgba(1, 1, 1, 0.26)
+                    cr.move_to(x_m + 4, 15)
+                    cr.show_text(f'{m_num}')
+
+        target_notes: Set[int] = set()
+        if self.song:
+            if self.mode == 'practica' and self.step_idx < len(self.song.steps):
+                target_notes = self._step_requerido(self.song.steps[self.step_idx])
+
+            i0 = bisect_left(self._note_starts, t_view - self._max_note_dur - 0.20)
+            i1 = bisect_right(self._note_starts, t_view + lookahead + 0.05)
+            visibles = [
+                n for n in self.song.notes[i0:i1]
+                if n.end >= t_view - 0.15 and n.start <= t_view + lookahead and n.pitch in self.key_rects
+            ]
+            by_pitch: Dict[int, list] = {}
+            for n in visibles:
+                by_pitch.setdefault(n.pitch, []).append(n)
+
+            geom = {}
+            for pitch, pnotes in by_pitch.items():
+                pnotes.sort(key=lambda x: x.start)
+                for idx_p, n in enumerate(pnotes):
+                    xl = roll_x + (n.start - t_view) * px_per_sec
+                    xr = roll_x + (n.end - t_view) * px_per_sec
+                    desired_r = max(xr, xl + 22.0)
+                    if idx_p + 1 < len(pnotes):
+                        next_n = pnotes[idx_p + 1]
+                        next_xl = roll_x + (next_n.start - t_view) * px_per_sec
+                        if next_n.start > n.start + 0.02:
+                            desired_r = min(desired_r, next_xl - 4.0)
+                    if desired_r - xl < 10.0:
+                        desired_r = xl + 10.0
+                    overlaps_prev = idx_p > 0 and pnotes[idx_p - 1].end > n.start + 0.02
+                    geom[id(n)] = (xl, desired_r, overlaps_prev)
+
+            visibles.sort(key=lambda x: (-(x.end - x.start), x.start))
+            cr.select_font_face('Sans', cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
+
+            cr.save()
+            cr.rectangle(roll_x, 0, roll_w, h)
+            cr.clip()
+
+            for n in visibles:
+                if self.roll_opacity <= 0.01:
+                    continue
+                _, ky, _, kh = self.key_rects[n.pitch]
+                x_left, x_right, overlaps_prev = geom[id(n)]
+                bar_w = max(10.0, x_right - x_left)
+                inset = 3.5 if overlaps_prev else 2.0
+                by = ky + inset
+                bh = max(7.0, kh - 2.0 * inset)
+
+                activo = (self.hand_filter == 'both' or n.hand == self.hand_filter)
+                is_target = (
+                    self.mode == 'practica'
+                    and n.pitch in target_notes
+                    and abs(n.start - self.current_time) <= 0.04
+                )
+                already_hit = is_target and (n.pitch in self.step_satisfied_notes)
+
+                r_c, g_c, b_c = theme['hit'] if already_hit else (theme['left'] if n.hand == 'left' else theme['right'])
+                alpha = (0.92 if activo else 0.16) * self.roll_opacity
+                vel_f = max(0.38, min(1.0, getattr(n, 'velocity', 85) / 127.0))
+
+                if activo:
+                    pad_g = 1.8 + 2.0 * vel_f
+                    rounded_rect(cr, x_left - pad_g, by - pad_g, bar_w + pad_g * 2.0, bh + pad_g * 2.0, 7.5)
+                    cr.set_source_rgba(r_c, g_c, b_c, (0.14 + 0.22 * vel_f) * self.roll_opacity)
+                    cr.fill()
+
+                rounded_rect(cr, x_left, by, bar_w, bh, 5.5)
+                if activo:
+                    grad = cairo.LinearGradient(x_left, by, x_left, by + bh)
+                    grad.add_color_stop_rgba(0.0, r_c, g_c, b_c, alpha * 0.90)
+                    grad.add_color_stop_rgba(0.5, min(1.0, r_c + 0.25), min(1.0, g_c + 0.25), min(1.0, b_c + 0.25), alpha * 0.65)
+                    grad.add_color_stop_rgba(1.0, r_c * 0.85, g_c * 0.85, b_c * 0.85, alpha * 0.95)
+                    cr.set_source(grad)
+                else:
+                    cr.set_source_rgba(r_c, g_c, b_c, alpha * 0.85)
+                cr.fill_preserve()
+
+                if is_target and not already_hit:
+                    cr.set_source_rgba(1.0, 0.96, 0.70, self.roll_opacity)
+                    cr.set_line_width(2.2)
+                else:
+                    cr.set_source_rgba(min(1.0, r_c + 0.45), min(1.0, g_c + 0.45), min(1.0, b_c + 0.45), (0.95 if activo else 0.25) * self.roll_opacity)
+                    cr.set_line_width(1.5)
+                cr.stroke()
+
+                if activo and self.roll_opacity >= 0.35 and bh >= 8.0:
+                    label = midi_to_name(n.pitch, self.spanish_names)
+                    if already_hit:
+                        label = f'✓{label}'
+                    font_sz = max(8.5, min(13.0, bh * 0.68))
+                    cr.set_font_size(font_sz)
+                    ekey = (label, int(round(font_sz * 2.0)))
+                    ew_eh = self._text_ext_cache.get(ekey)
+                    if ew_eh is None:
+                        ext = cr.text_extents(label)
+                        ew_eh = (ext.width, ext.height)
+                        if len(self._text_ext_cache) < 512:
+                            self._text_ext_cache[ekey] = ew_eh
+                    ew, eh = ew_eh
+                    if bar_w >= ew + 6.0:
+                        tx = x_left + 5.0
+                        ty = by + (bh + eh) / 2.0 - 0.5
+                        cr.set_source_rgba(0.0, 0.0, 0.0, 0.88)
+                        cr.move_to(tx + 1.0, ty + 1.0)
+                        cr.show_text(label)
+                        cr.set_source_rgba(1.0, 1.0, 1.0, 1.0)
+                        cr.move_to(tx, ty)
+                        cr.show_text(label)
+                    else:
+                        pill_w = ew + 7.0
+                        pill_h = max(13.5, eh + 4.0)
+                        px_c = x_left + (bar_w - pill_w) / 2.0
+                        py_c = by + (bh - pill_h) / 2.0
+                        rounded_rect(cr, px_c, py_c, pill_w, pill_h, 4.0)
+                        cr.set_source_rgba(0.05, 0.08, 0.14, 0.90 * self.roll_opacity)
+                        cr.fill_preserve()
+                        cr.set_source_rgba(r_c, g_c, b_c, 0.95 * self.roll_opacity)
+                        cr.set_line_width(1.1)
+                        cr.stroke()
+                        cr.set_source_rgba(1.0, 1.0, 1.0, self.roll_opacity)
+                        cr.move_to(px_c + (pill_w - ew) / 2.0, py_c + (pill_h + eh) / 2.0 - 0.5)
+                        cr.show_text(label)
+            cr.restore()
+
+        # Línea láser vertical en el borde de impacto (tema Neón)
+        if theme['laser_line']:
+            edge = cairo.LinearGradient(roll_x, 0, roll_x + 14, 0)
+            edge.add_color_stop_rgba(0.0, 0.15, 0.75, 1.0, 0.45)
+            edge.add_color_stop_rgba(1.0, 0.0, 0.65, 1.0, 0.0)
+            cr.set_source(edge)
+            cr.rectangle(roll_x, 0, 14, h)
+            cr.fill()
+            cr.set_source_rgba(0.45, 0.88, 1.0, 0.9)
+            cr.set_line_width(2.0)
+            cr.move_to(roll_x, 0)
+            cr.line_to(roll_x, h)
+            cr.stroke()
+
+        # Efectos de impacto horizontales (haces de luz y chispas hacia la derecha)
+        for ef in self.hit_effects:
+            p = ef.age / ef.duration
+            inv = 1.0 - p
+            r_c, g_c, b_c = ef.color
+            beam_w = 135.0 * (0.35 + 0.65 * p)
+            beam = cairo.LinearGradient(ef.x, ef.y, ef.x + beam_w, ef.y)
+            beam.add_color_stop_rgba(0.0, r_c, g_c, b_c, 0.52 * inv)
+            beam.add_color_stop_rgba(0.55, r_c, g_c, b_c, 0.16 * inv)
+            beam.add_color_stop_rgba(1.0, r_c, g_c, b_c, 0.0)
+            cr.set_source(beam)
+            cr.rectangle(ef.x, ef.y - ef.w * 0.42, beam_w, ef.w * 0.84)
+            cr.fill()
+
+            rad = max(8.0, ef.w * (0.45 + 0.55 * p))
+            glow = cairo.RadialGradient(ef.x, ef.y, 1.0, ef.x, ef.y, rad)
+            glow.add_color_stop_rgba(0.0, 1.0, 1.0, 1.0, 0.85 * inv)
+            glow.add_color_stop_rgba(0.4, r_c, g_c, b_c, 0.52 * inv)
+            glow.add_color_stop_rgba(1.0, r_c, g_c, b_c, 0.0)
+            cr.set_source(glow)
+            cr.arc(ef.x, ef.y, rad, 0, 2 * math.pi)
+            cr.fill()
+
+            for dy_s, vx, vy, sz in ef.sparks:
+                sx = ef.x + vx * ef.age
+                sy = ef.y + dy_s + vy * ef.age
+                cr.set_source_rgba(min(1.0, r_c + 0.3), min(1.0, g_c + 0.3), min(1.0, b_c + 0.3), 0.90 * inv)
+                cr.arc(sx, sy, sz * (0.4 + 0.6 * inv), 0, 2 * math.pi)
+                cr.fill()
+
+        # Teclado vertical en caché (ImageSurface)
+        felt_w = 5.0
+        kb_vis_w = max(24.0, kb_w - felt_w)
+        kb_key = ('vert', self.theme_id, int(kb_w), int(h), self.spanish_names, vis_min, vis_max)
+        if self._kb_cache is None or self._kb_cache_key != kb_key:
+            ksurf = cairo.ImageSurface(cairo.FORMAT_ARGB32, max(1, int(kb_w)), max(1, int(h)))
+            kcr = cairo.Context(ksurf)
+            kcr.set_source_rgb(0.03, 0.035, 0.045)
+            kcr.rectangle(0, 0, kb_w, h)
+            kcr.fill()
+
+            for n in white_notes:
+                _, ky, _, kh = self.key_rects[n]
+                kgrad = cairo.LinearGradient(0, ky, kb_vis_w, ky)
+                if theme['ivory']:
+                    kgrad.add_color_stop_rgb(0.00, 0.84, 0.82, 0.78)
+                    kgrad.add_color_stop_rgb(0.12, 0.96, 0.94, 0.90)
+                    kgrad.add_color_stop_rgb(0.88, 0.91, 0.88, 0.83)
+                    kgrad.add_color_stop_rgb(1.00, 0.78, 0.75, 0.70)
+                else:
+                    kgrad.add_color_stop_rgb(0.00, 0.84, 0.88, 0.93)
+                    kgrad.add_color_stop_rgb(0.12, 0.97, 0.98, 1.00)
+                    kgrad.add_color_stop_rgb(0.88, 0.87, 0.90, 0.94)
+                    kgrad.add_color_stop_rgb(1.00, 0.76, 0.80, 0.86)
+                kcr.set_source(kgrad)
+                rounded_rect(kcr, 0.0, ky + 0.5, kb_vis_w - 1.0, max(4.0, kh - 1.2), 2.5)
+                kcr.fill_preserve()
+                kcr.set_source_rgb(0.10, 0.11, 0.14)
+                kcr.set_line_width(0.9)
+                kcr.stroke()
+
+                kcr.set_source_rgb(0.08, 0.09, 0.12 if n % 12 == 0 else 0.36)
+                kcr.select_font_face('Sans', cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
+                w_fsz = max(9.0, min(13.0, kh * 0.54))
+                kcr.set_font_size(w_fsz + 0.6 if n % 12 == 0 else w_fsz)
+                txt = midi_to_name(n, self.spanish_names)
+                ext = kcr.text_extents(txt)
+                kcr.move_to(kb_vis_w - ext.width - 7.0, ky + (kh + ext.height) / 2.0 - 0.5)
+                kcr.show_text(txt)
+
+            for n in range(vis_min, vis_max + 1):
+                if not is_black(n):
+                    continue
+                _, ky, bw_k, kh = self.key_rects[n]
+                kcr.set_source_rgba(0.0, 0.0, 0.0, 0.35)
+                rounded_rect(kcr, 2.0, ky + 2.0, bw_k, kh + 1.0, 2.5)
+                kcr.fill()
+                bgrad = cairo.LinearGradient(0, ky, bw_k, ky)
+                bgrad.add_color_stop_rgb(0.00, 0.22, 0.24, 0.29)
+                bgrad.add_color_stop_rgb(0.80, 0.06, 0.07, 0.10)
+                bgrad.add_color_stop_rgb(0.92, 0.16, 0.18, 0.22)
+                bgrad.add_color_stop_rgb(1.00, 0.04, 0.05, 0.07)
+                kcr.set_source(bgrad)
+                rounded_rect(kcr, 0.0, ky, bw_k, kh, 2.5)
+                kcr.fill_preserve()
+                kcr.set_source_rgb(0.02, 0.03, 0.05)
+                kcr.set_line_width(0.9)
+                kcr.stroke()
+                btxt = midi_to_name(n, self.spanish_names)[:-1]
+                kcr.select_font_face('Sans', cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
+                b_fsz = max(8.0, min(11.5, kh * 0.68))
+                kcr.set_font_size(b_fsz)
+                bext = kcr.text_extents(btxt)
+                kcr.set_source_rgba(0.96, 0.98, 1.0, 0.90)
+                kcr.move_to(bw_k - bext.width - 6.0, ky + (kh + bext.height) / 2.0 - 0.5)
+                kcr.show_text(btxt)
+
+            # Tira de fieltro vertical en el borde derecho del teclado
+            fr, fg, fb = theme['felt']
+            fgrad = cairo.LinearGradient(kb_vis_w, 0, kb_w, 0)
+            fgrad.add_color_stop_rgb(0.0, fr * 0.55, fg * 0.55, fb * 0.55)
+            fgrad.add_color_stop_rgb(0.55, fr, fg, fb)
+            fgrad.add_color_stop_rgb(1.0, fr * 0.40, fg * 0.40, fb * 0.40)
+            kcr.set_source(fgrad)
+            kcr.rectangle(kb_vis_w, 0, felt_w, h)
+            kcr.fill()
+
+            self._kb_cache = ksurf
+            self._kb_cache_key = kb_key
+
+        cr.set_source_surface(self._kb_cache, 0, 0)
+        cr.paint()
+
+        # Teclas activas / pulsadas en modo vertical
+        active_keys = (
+            set(self.pressed_notes.keys())
+            | set(self._key_press_anim.keys())
+            | target_notes
+            | set(self.wrong_flash_notes.keys())
+        )
+        dirty_blacks: Set[int] = set()
+        for n in active_keys:
+            if n not in self.key_rects:
+                continue
+            if is_black(n):
+                dirty_blacks.add(n)
+                continue
+            _, ky, _, kh = self.key_rects[n]
+            press_amt = self._key_press_anim.get(n, 1.0 if n in self.pressed_notes else 0.0)
+            pressed = (n in self.pressed_notes) or (press_amt > 0.04)
+            dx = 2.6 * press_amt
+            if n in self.wrong_flash_notes:
+                cr.set_source_rgb(0.95, 0.25, 0.25)
+            elif pressed:
+                rc, gc, bc = self.pressed_notes.get(n) or self._key_press_color.get(n, theme['right'])
+                br, bg_c, bb = (0.94, 0.92, 0.88) if theme['ivory'] else (0.94, 0.96, 0.99)
+                cr.set_source_rgb(br + (rc - br) * press_amt, bg_c + (gc - bg_c) * press_amt, bb + (bc - bb) * press_amt)
+            elif n in target_notes and n in self.step_satisfied_notes:
+                cr.set_source_rgb(*theme['hit'])
+            else:
+                cr.set_source_rgb(0.68, 0.92, 1.00) if not theme['ivory'] else cr.set_source_rgb(1.00, 0.91, 0.62)
+            rounded_rect(cr, 0.0, ky + 0.5, max(12.0, kb_vis_w - 1.0 - dx), max(4.0, kh - 1.2), 2.5)
+            cr.fill_preserve()
+            cr.set_source_rgb(0.10, 0.11, 0.14)
+            cr.set_line_width(0.9)
+            cr.stroke()
+            cr.set_source_rgb(0.08, 0.09, 0.12)
+            cr.select_font_face('Sans', cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
+            cr.set_font_size(max(9.0, min(13.0, kh * 0.54)))
+            txt = midi_to_name(n, self.spanish_names)
+            ext = cr.text_extents(txt)
+            cr.move_to(kb_vis_w - ext.width - 7.0 - dx * 0.5, ky + (kh + ext.height) / 2.0 - 0.5)
+            cr.show_text(txt)
+            if n - 1 >= vis_min and is_black(n - 1) and (n - 1) in self.key_rects:
+                dirty_blacks.add(n - 1)
+            if n + 1 <= vis_max and is_black(n + 1) and (n + 1) in self.key_rects:
+                dirty_blacks.add(n + 1)
+
+        for n in dirty_blacks:
+            _, ky, bw_k, kh = self.key_rects[n]
+            press_amt = self._key_press_anim.get(n, 1.0 if n in self.pressed_notes else 0.0)
+            pressed = (n in self.pressed_notes) or (press_amt > 0.04)
+            dx = 2.0 * press_amt
+            if n in self.wrong_flash_notes:
+                cr.set_source_rgb(0.90, 0.18, 0.18)
+            elif pressed:
+                rc, gc, bc = self.pressed_notes.get(n) or self._key_press_color.get(n, theme['right'])
+                cr.set_source_rgb(0.10 + (rc - 0.10) * press_amt, 0.11 + (gc - 0.11) * press_amt, 0.14 + (bc - 0.14) * press_amt)
+            elif n in target_notes and n in self.step_satisfied_notes:
+                cr.set_source_rgb(*theme['hit'])
+            elif n in target_notes:
+                cr.set_source_rgb(0.22, 0.78, 0.96) if not theme['ivory'] else cr.set_source_rgb(0.96, 0.78, 0.28)
+            else:
+                cr.set_source_rgb(0.08, 0.09, 0.12)
+            rounded_rect(cr, 0.0, ky, max(10.0, bw_k - dx), kh, 2.5)
+            cr.fill_preserve()
+            cr.set_source_rgb(0.02, 0.03, 0.05)
+            cr.set_line_width(0.9)
+            cr.stroke()
+            btxt = midi_to_name(n, self.spanish_names)[:-1]
+            cr.select_font_face('Sans', cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
+            cr.set_font_size(max(8.0, min(11.5, kh * 0.68)))
+            bext = cr.text_extents(btxt)
+            cr.set_source_rgba(1.0, 1.0, 1.0, 1.0 if (n in target_notes or pressed) else 0.90)
+            cr.move_to(bw_k - bext.width - 6.0 - dx * 0.5, ky + (kh + bext.height) / 2.0 - 0.5)
+            cr.show_text(btxt)
+
+        # HUD concierto (desplazado al área de notas) + Toast
+        if self.show_concert_hud and self.song:
+            cr.save()
+            cr.translate(roll_x, 0)
+            self._draw_concert_hud(cr, int(roll_w), h)
+            cr.restore()
+
+        if self.toast_msg is not None:
+            tm_txt, tm_col, tm_age = self.toast_msg
+            alpha_tm = min(1.0, tm_age / 0.18) * min(1.0, max(0.0, (2.4 - tm_age) / 0.45))
+            if alpha_tm > 0.02:
+                cr.select_font_face('Sans', cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
+                cr.set_font_size(13.0)
+                ext = cr.text_extents(tm_txt)
+                pw, ph = ext.width + 26.0, 32.0
+                px = roll_x + (roll_w - pw) / 2.0
+                py = h - 52.0
+                rounded_rect(cr, px, py, pw, ph, 10.0)
+                cr.set_source_rgba(0.04, 0.07, 0.14, 0.90 * alpha_tm)
+                cr.fill_preserve()
+                cr.set_source_rgba(*tm_col, 0.85 * alpha_tm)
+                cr.set_line_width(1.4)
+                cr.stroke()
+                cr.set_source_rgba(0.97, 0.98, 1.0, alpha_tm)
+                cr.move_to(px + 13.0, py + 21.0)
+                cr.show_text(tm_txt)
+
+        if self.show_shortcuts_overlay:
+            self._draw_shortcuts_overlay(cr, w, h)
+
     def on_draw(self, widget, cr: cairo.Context):
         w = widget.get_allocated_width()
         h = widget.get_allocated_height()
+        theme = THEMES.get(self.theme_id, THEMES['eclipse'])
+        if self.vertical_mode:
+            self._draw_vertical_mode(cr, w, h, theme)
+            return
 
         roll_h, piano_h, staff_h = self._calcular_layout_canvas(h)
         self._last_layout = (roll_h, piano_h, staff_h)
-        theme = THEMES.get(self.theme_id, THEMES['eclipse'])
 
         bg_surf = self._ensure_bg_cache(w, roll_h)
         cr.set_source_surface(bg_surf, 0, 0)
@@ -3142,65 +3743,7 @@ class PianoPracticaApp(Gtk.Window):
 
         # Ventana flotante de Atajos de Teclado (? / F1)
         if self.show_shortcuts_overlay:
-            cr.set_source_rgba(0.01, 0.02, 0.05, 0.68)
-            cr.rectangle(0, 0, w, h)
-            cr.fill()
-            sw, sh = min(560.0, w - 40.0), min(340.0, h - 40.0)
-            sx, sy = (w - sw) / 2.0, (h - sh) / 2.0
-            rounded_rect(cr, sx, sy, sw, sh, 16.0)
-            cr.set_source_rgba(0.05, 0.08, 0.14, 0.96)
-            cr.fill_preserve()
-            cr.set_source_rgba(0.22, 0.74, 0.97, 0.88)
-            cr.set_line_width(2.0)
-            cr.stroke()
-            cr.select_font_face('Sans', cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
-            cr.set_font_size(16.0)
-            cr.set_source_rgb(0.96, 0.98, 1.0)
-            cr.move_to(sx + 24.0, sy + 34.0)
-            cr.show_text('Atajos de Teclado · Piano Neón')
-            cr.set_font_size(11.0)
-            cr.set_source_rgba(0.58, 0.64, 0.74, 0.95)
-            cr.move_to(sx + sw - 120.0, sy + 32.0)
-            cr.show_text('Esc / ? cerrar')
-            left_col = [
-                ('Espacio', 'Iniciar / Pausar'),
-                ('R', 'Reiniciar canción'),
-                ('1 / 2 / 3', 'Práctica / Normal / Demo'),
-                ('L', 'Activar / desactivar bucle'),
-                ('← / →', 'Saltar 1 compás (Shift = 4)'),
-                ('+ / -', 'Subir / bajar velocidad'),
-                ('B', 'Abrir / cerrar Biblioteca'),
-            ]
-            right_col = [
-                ('T', 'Cambiar tema visual'),
-                ('H', 'Mostrar / ocultar HUD'),
-                ('P', 'Mostrar / ocultar Partitura'),
-                ('G', 'Estilo Pergamino / Oscura'),
-                ('M', 'Metrónomo y cuenta atrás'),
-                ('F', 'Mano fantasma (1 mano)'),
-                ('D', 'Bucle en compases difíciles'),
-            ]
-            for col_i, items in enumerate((left_col, right_col)):
-                cx_col = sx + 24.0 + col_i * (sw / 2.0 - 8.0)
-                for row_i, (k_txt, d_txt) in enumerate(items):
-                    ry = sy + 66.0 + row_i * 36.0
-                    rounded_rect(cr, cx_col, ry - 15.0, 68.0, 22.0, 6.0)
-                    cr.set_source_rgba(0.12, 0.18, 0.28, 0.95)
-                    cr.fill_preserve()
-                    cr.set_source_rgba(0.30, 0.45, 0.65, 0.75)
-                    cr.set_line_width(1.0)
-                    cr.stroke()
-                    cr.select_font_face('Sans', cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
-                    cr.set_font_size(10.5)
-                    ek = cr.text_extents(k_txt)
-                    cr.set_source_rgb(0.38, 0.88, 1.0)
-                    cr.move_to(cx_col + (68.0 - ek.width) / 2.0, ry)
-                    cr.show_text(k_txt)
-                    cr.select_font_face('Sans', cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_NORMAL)
-                    cr.set_font_size(11.5)
-                    cr.set_source_rgb(0.86, 0.90, 0.96)
-                    cr.move_to(cx_col + 78.0, ry)
-                    cr.show_text(d_txt)
+            self._draw_shortcuts_overlay(cr, w, h)
 
         # Banner de porcentaje final motivacional en Modo Normal
         if self.mode == 'normal' and self.show_score_banner:
@@ -3607,6 +4150,8 @@ class PianoPracticaApp(Gtk.Window):
         self.canvas.queue_draw()
 
     def _splitter_en_y(self, y: float) -> Optional[str]:
+        if self.vertical_mode:
+            return None
         h = self.canvas.get_allocated_height()
         if h <= 0:
             return None
@@ -3745,6 +4290,9 @@ class PianoPracticaApp(Gtk.Window):
 
         kv = event.keyval
         if kv == Gdk.KEY_Escape:
+            if self.stream_clean_mode:
+                self._set_stream_clean(False)
+                return True
             if hasattr(self, 'btn_opts') and self.btn_opts.get_active():
                 self.btn_opts.set_active(False)
                 return True
@@ -3776,6 +4324,15 @@ class PianoPracticaApp(Gtk.Window):
 
         if self.stack.get_visible_child_name() != 'piano':
             return False
+
+        if kv in (Gdk.KEY_v, Gdk.KEY_V) and not self.pc_keyboard_mode and not (event.state & Gdk.ModifierType.CONTROL_MASK):
+            if hasattr(self, 'chk_vertical'):
+                self.chk_vertical.set_active(not self.vertical_mode)
+            return True
+
+        if kv in (Gdk.KEY_h, Gdk.KEY_H) and not self.pc_keyboard_mode and not (event.state & Gdk.ModifierType.CONTROL_MASK):
+            self._set_stream_clean(not self.stream_clean_mode)
+            return True
 
         if kv in (Gdk.KEY_k, Gdk.KEY_K) and not (event.state & Gdk.ModifierType.CONTROL_MASK):
             if hasattr(self, 'btn_pc_mode'):
@@ -4063,6 +4620,7 @@ class PianoPracticaApp(Gtk.Window):
             reverb_pct=self.reverb_pct,
             roll_lookahead=self.roll_lookahead,
             auto_fit_range=self.auto_fit_range,
+            vertical_mode=self.vertical_mode,
         )
 
     def al_cerrar(self, *_):
