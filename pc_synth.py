@@ -1,0 +1,90 @@
+"""Sintetizador ligero de piano para PC (numpy + paplay) con reloj sincronizado."""
+
+import subprocess
+import threading
+from typing import Dict
+import numpy as np
+
+
+class PianoSynthPC:
+    def __init__(self, sample_rate: int = 44100, block_size: int = 256):
+        self.sr = sample_rate
+        self.block_size = block_size
+        self.active: Dict[int, list] = {}  # pitch -> [phase, amp, released]
+        self.lock = threading.Lock()
+        self.running = False
+        self.proc = None
+        self.thread = None
+
+    def start(self):
+        if self.running:
+            return
+        self.running = True
+        self.proc = subprocess.Popen(
+            ['paplay', '--raw', f'--rate={self.sr}', '--channels=1', '--format=s16le', '--latency-msec=10'],
+            stdin=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+        )
+        self.thread = threading.Thread(target=self._audio_loop, daemon=True)
+        self.thread.start()
+
+    def note_on(self, pitch: int, velocity: int = 80):
+        if not self.running:
+            self.start()
+        amp = min(1.0, max(0.12, velocity / 127.0)) * 0.26
+        with self.lock:
+            self.active[pitch] = [0.0, amp, False]
+
+    def note_off(self, pitch: int):
+        with self.lock:
+            if pitch in self.active:
+                self.active[pitch][2] = True
+
+    def all_notes_off(self):
+        with self.lock:
+            self.active.clear()
+
+    def stop(self):
+        self.running = False
+        self.all_notes_off()
+        if self.proc is not None:
+            try:
+                self.proc.stdin.close()
+                self.proc.terminate()
+            except Exception:
+                pass
+            self.proc = None
+
+    def _audio_loop(self):
+        t_step = np.arange(self.block_size, dtype=np.float32) / self.sr
+        decay_hold = 0.994
+        decay_rel = 0.91
+        while self.running and self.proc and self.proc.poll() is None:
+            mix = np.zeros(self.block_size, dtype=np.float32)
+            with self.lock:
+                to_del = []
+                for pitch, state in self.active.items():
+                    phase, amp, released = state
+                    freq = 440.0 * (2.0 ** ((pitch - 69) / 12.0))
+                    w = 2.0 * np.pi * freq
+                    wave = (
+                        0.72 * np.sin(w * t_step + phase)
+                        + 0.20 * np.sin(2.0 * w * t_step + 2.0 * phase)
+                        + 0.08 * np.sin(3.0 * w * t_step + 3.0 * phase)
+                    )
+                    mix += wave * amp
+                    state[0] = float((phase + w * (self.block_size / self.sr)) % (2.0 * np.pi))
+                    state[1] *= (decay_rel if released else decay_hold)
+                    if state[1] < 0.002:
+                        to_del.append(pitch)
+                for p in to_del:
+                    del self.active[p]
+
+            mix = np.tanh(mix) * 24000.0
+            pcm = mix.astype('<i2').tobytes()
+            try:
+                # paplay stdin bloquea al ritmo exacto del reloj de audio (sin sleep artificial)
+                self.proc.stdin.write(pcm)
+                self.proc.stdin.flush()
+            except Exception:
+                break

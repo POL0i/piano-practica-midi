@@ -1,0 +1,18 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+*.log
+
+# Canciones MIDI y portadas personales (no subir al repositorio)
+canciones/
+portadas/
+*.mid
+*.midi
+
+# Temporales / SO / IDE
+.DS_Store
+*.tmp
+.vscode/
