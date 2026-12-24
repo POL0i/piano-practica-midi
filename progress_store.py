@@ -1,12 +1,74 @@
-"""Almacenamiento local de progreso, récords y mapa de calor de errores por compás."""
+"""Almacenamiento local de progreso, récords, mapa de calor y preferencias de usuario."""
 
 import json
 from datetime import date
 from pathlib import Path
-from typing import Dict, Optional, Tuple
+from typing import Any, Dict, Optional, Tuple
 
 
-DEFAULT_PROGRESS_PATH = Path.home() / '.local' / 'share' / 'piano-neon' / 'progreso.json'
+DATA_DIR = Path.home() / '.local' / 'share' / 'piano-neon'
+DEFAULT_PROGRESS_PATH = DATA_DIR / 'progreso.json'
+DEFAULT_SETTINGS_PATH = DATA_DIR / 'ajustes.json'
+
+DEFAULT_SETTINGS: Dict[str, Any] = {
+    'theme_id': 'eclipse',
+    'show_concert_hud': True,
+    'show_staff': True,
+    'staff_style': 'parchment',
+    'roll_opacity': 1.0,
+    'spanish_names': False,
+    'ghost_hand': True,
+    'metronome_enabled': False,
+    'auto_ramp': False,
+    'speed_pct': 100,
+    'last_song_path': '',
+}
+
+
+class SettingsStore:
+    """Guarda y restaura preferencias visuales y de práctica en ajustes.json."""
+
+    def __init__(self, path: Optional[Path] = None):
+        self.path = Path(path) if path is not None else DEFAULT_SETTINGS_PATH
+        self.values: Dict[str, Any] = dict(DEFAULT_SETTINGS)
+        self.load()
+
+    def load(self):
+        self.values = dict(DEFAULT_SETTINGS)
+        if not self.path.is_file():
+            return
+        try:
+            raw = json.loads(self.path.read_text(encoding='utf-8'))
+            if isinstance(raw, dict):
+                for k in DEFAULT_SETTINGS:
+                    if k in raw:
+                        self.values[k] = raw[k]
+        except Exception:
+            pass
+
+    def save(self):
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.path.with_suffix('.tmp')
+            tmp.write_text(
+                json.dumps(self.values, ensure_ascii=False, indent=2),
+                encoding='utf-8',
+            )
+            tmp.replace(self.path)
+        except Exception:
+            pass
+
+    def get(self, key: str, default: Any = None) -> Any:
+        return self.values.get(key, DEFAULT_SETTINGS.get(key, default))
+
+    def update(self, **kwargs):
+        changed = False
+        for k, v in kwargs.items():
+            if k in DEFAULT_SETTINGS and self.values.get(k) != v:
+                self.values[k] = v
+                changed = True
+        if changed:
+            self.save()
 
 
 class ProgressStore:

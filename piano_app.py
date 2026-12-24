@@ -15,7 +15,7 @@ import mido
 
 from midi_loader import CancionMIDI, cargar_midi, midi_to_name
 from pc_synth import PianoSynthPC
-from progress_store import ProgressStore
+from progress_store import ProgressStore, SettingsStore
 from staff_renderer import draw_grand_staff
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -352,19 +352,31 @@ class PianoPracticaApp(Gtk.Window):
         self._timeline_drag_mode: Optional[str] = None
         self._timeline_select_anchor_bar: int = 1
         self._syncing_loop_spins: bool = False
-        self.theme_id: str = 'eclipse'
-        self.show_concert_hud: bool = True
-        self.show_staff: bool = True
-        self.staff_style: str = 'parchment'  # 'parchment' | 'dark'
-        self.roll_opacity: float = 1.0       # 1.0 | 0.4 | 0.0
+        self.settings = SettingsStore()
+        self.theme_id: str = str(self.settings.get('theme_id', 'eclipse'))
+        if self.theme_id not in THEMES:
+            self.theme_id = 'eclipse'
+        self.show_concert_hud: bool = bool(self.settings.get('show_concert_hud', True))
+        self.show_staff: bool = bool(self.settings.get('show_staff', True))
+        self.staff_style: str = str(self.settings.get('staff_style', 'parchment'))
+        if self.staff_style not in ('parchment', 'dark'):
+            self.staff_style = 'parchment'
+        self.roll_opacity: float = float(self.settings.get('roll_opacity', 1.0))
+        self.spanish_names = bool(self.settings.get('spanish_names', False))
+        saved_spd = max(25, min(120, int(self.settings.get('speed_pct', 100))))
+        self.speed = saved_spd / 100.0
         self._bg_cache: Optional[cairo.ImageSurface] = None
         self._bg_cache_key: Tuple[str, int, int] = ('', 0, 0)
         self.progress = ProgressStore()
         self.session_bar_errors: Dict[int, int] = {}
         self._library_dirty: bool = False
-        self.ghost_hand: bool = True
-        self.auto_ramp: bool = False
-        self.metronome_enabled: bool = False
+        self._lib_diff_filter: str = 'all'
+        self.ghost_hand: bool = bool(self.settings.get('ghost_hand', True))
+        self.auto_ramp: bool = bool(self.settings.get('auto_ramp', False))
+        self.metronome_enabled: bool = bool(self.settings.get('metronome_enabled', False))
+        self.sustain_down: bool = False
+        self.sustained_notes: Set[int] = set()
+        self.show_shortcuts_overlay: bool = False
         self.countin_remaining: float = 0.0
         self.countin_beat_dur: float = 0.5
         self.countin_total_beats: int = 4
@@ -470,7 +482,7 @@ class PianoPracticaApp(Gtk.Window):
         row_spd = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         row_spd.pack_start(Gtk.Label(label='Velocidad %:'), False, False, 0)
         self.scale_speed = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 25, 120, 5)
-        self.scale_speed.set_value(100)
+        self.scale_speed.set_value(int(round(self.speed * 100)))
         self.scale_speed.set_size_request(155, -1)
         self.scale_speed.set_value_pos(Gtk.PositionType.RIGHT)
         self.scale_speed.connect('value-changed', self.on_speed_changed)
@@ -500,11 +512,12 @@ class PianoPracticaApp(Gtk.Window):
         rb_en = Gtk.RadioButton.new_with_label_from_widget(None, 'C D E')
         rb_en.set_mode(False)
         rb_en.set_name('seg_btn')
-        rb_en.set_active(True)
+        rb_en.set_active(not self.spanish_names)
         rb_en.connect('toggled', lambda b: self._set_notation(False) if b.get_active() else None)
         rb_es = Gtk.RadioButton.new_with_label_from_widget(rb_en, 'Do Re Mi')
         rb_es.set_mode(False)
         rb_es.set_name('seg_btn')
+        rb_es.set_active(self.spanish_names)
         rb_es.connect('toggled', lambda b: self._set_notation(True) if b.get_active() else None)
         not_box.pack_start(rb_en, False, False, 0)
         not_box.pack_start(rb_es, False, False, 0)
@@ -615,6 +628,11 @@ class PianoPracticaApp(Gtk.Window):
         btn_opts.set_popover(popover)
         topbar.pack_start(btn_opts, False, False, 0)
 
+        btn_help = Gtk.Button(label='?')
+        btn_help.set_tooltip_text('Ver atajos de teclado (? o F1)')
+        btn_help.connect('clicked', lambda *_: self._toggle_shortcuts_overlay())
+        topbar.pack_start(btn_help, False, False, 0)
+
         self.info_lbl = Gtk.Label()
         self.info_lbl.set_halign(Gtk.Align.END)
         topbar.pack_end(self.info_lbl, True, True, 6)
@@ -652,19 +670,46 @@ class PianoPracticaApp(Gtk.Window):
 
         self.stack.add_named(piano_page, 'piano')
 
-        # Vista Biblioteca: Izquierda = Tarjetas por sección | Derecha = Preview completo del MIDI
+        # Vista Biblioteca: Izquierda = Buscador + Tarjetas por sección | Derecha = Preview completo del MIDI
         lib_paned = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
         lib_paned.set_name('library_view')
+
+        lib_left = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        filter_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        filter_bar.set_margin_top(12)
+        filter_bar.set_margin_bottom(6)
+        filter_bar.set_margin_start(20)
+        filter_bar.set_margin_end(16)
+        self.lib_search = Gtk.SearchEntry()
+        self.lib_search.set_placeholder_text('🔍 Buscar canción por título o tema... (atajo: /)')
+        self.lib_search.connect('search-changed', lambda *_: self._poblar_biblioteca())
+        filter_bar.pack_start(self.lib_search, True, True, 0)
+
+        diff_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=2)
+        diff_box.set_name('seg_box')
+        prev_d = None
+        for did, dlabel in (('all', 'Todas'), ('Fácil', 'Fácil'), ('Media', 'Media'), ('Difícil', 'Difícil')):
+            rb = Gtk.RadioButton.new_with_label_from_widget(prev_d, dlabel)
+            rb.set_mode(False)
+            rb.set_name('seg_btn')
+            if prev_d is None:
+                prev_d = rb
+                rb.set_active(True)
+            rb.connect('toggled', self._on_lib_diff_toggled, did)
+            diff_box.pack_start(rb, False, False, 0)
+        filter_bar.pack_end(diff_box, False, False, 0)
+        lib_left.pack_start(filter_bar, False, False, 0)
 
         lib_scroll = Gtk.ScrolledWindow()
         lib_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
         self.lib_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=16)
-        self.lib_box.set_margin_top(16)
+        self.lib_box.set_margin_top(12)
         self.lib_box.set_margin_bottom(24)
         self.lib_box.set_margin_start(20)
         self.lib_box.set_margin_end(16)
         lib_scroll.add(self.lib_box)
-        lib_paned.pack_start(lib_scroll, True, True, 0)
+        lib_left.pack_start(lib_scroll, True, True, 0)
+        lib_paned.pack_start(lib_left, True, True, 0)
 
         # Panel lateral de Previsualización de MIDI
         preview_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
@@ -748,12 +793,27 @@ class PianoPracticaApp(Gtk.Window):
             ('★ Arreglos Completos (VGMusic)', CANCIONES_DIR / 'completas'),
         ]
 
+        query = self.lib_search.get_text().strip().lower() if hasattr(self, 'lib_search') else ''
+        total_mostradas = 0
         for titulo_sec, carpeta in secciones:
             if not carpeta.is_dir():
                 continue
-            archivos = sorted(carpeta.glob('*.mid'))
+            archivos_raw = sorted(carpeta.glob('*.mid'))
+            archivos = []
+            for p_cand in archivos_raw:
+                if query:
+                    _, _, desc_c = metadata_cancion(p_cand.name)
+                    hay = f'{p_cand.stem.replace("_", " ")} {desc_c}'.lower()
+                    if query not in hay:
+                        continue
+                if self._lib_diff_filter != 'all':
+                    m_obj = self._obtener_midi_cacheado(str(p_cand))
+                    if m_obj.difficulty != self._lib_diff_filter:
+                        continue
+                archivos.append(p_cand)
             if not archivos:
                 continue
+            total_mostradas += len(archivos)
 
             lbl_sec = Gtk.Label(xalign=0)
             lbl_sec.set_name('section_title')
@@ -778,7 +838,25 @@ class PianoPracticaApp(Gtk.Window):
 
             self.lib_box.pack_start(flow, False, False, 0)
 
+        if total_mostradas == 0:
+            lbl_empty = Gtk.Label(xalign=0.5)
+            lbl_empty.set_margin_top(36)
+            lbl_empty.set_markup(
+                '<span foreground="#94a3b8" size="12000">Sin canciones que coincidan con el filtro actual.</span>'
+            )
+            self.lib_box.pack_start(lbl_empty, False, False, 0)
+
         self.lib_box.show_all()
+
+    def _on_lib_diff_toggled(self, btn, diff_id: str):
+        if not btn.get_active():
+            return
+        self._lib_diff_filter = diff_id
+        self._poblar_biblioteca()
+
+    def _toggle_shortcuts_overlay(self):
+        self.show_shortcuts_overlay = not self.show_shortcuts_overlay
+        self.canvas.queue_draw()
 
     def _crear_tarjeta_cancion(self, path: Path) -> Gtk.Button:
         btn = Gtk.Button()
@@ -932,6 +1010,11 @@ class PianoPracticaApp(Gtk.Window):
             self.stack.set_visible_child_name('piano')
 
     def _cargar_inicial(self):
+        last_path = str(self.settings.get('last_song_path', '') or '')
+        if last_path and Path(last_path).is_file():
+            self.cargar_archivo(last_path)
+            self._mostrar_preview(last_path)
+            return
         nuevos_dir = CANCIONES_DIR / 'nuevos_deltarune'
         mids = sorted(nuevos_dir.glob('*.mid')) if nuevos_dir.is_dir() else []
         if not mids and CANCIONES_DIR.is_dir():
@@ -1122,9 +1205,22 @@ class PianoPracticaApp(Gtk.Window):
         try:
             for msg in self.midi_in.iter_pending():
                 if msg.type == 'note_on' and msg.velocity > 0:
+                    self.sustained_notes.discard(msg.note)
                     self._procesar_nota_pulsada(msg.note)
                 elif msg.type == 'note_off' or (msg.type == 'note_on' and msg.velocity == 0):
-                    self.pressed_notes.pop(msg.note, None)
+                    if self.sustain_down:
+                        self.sustained_notes.add(msg.note)
+                    else:
+                        self.pressed_notes.pop(msg.note, None)
+                elif msg.type == 'control_change' and msg.control == 64:
+                    down = (msg.value >= 64)
+                    if self.sustain_down and not down:
+                        for sn in list(self.sustained_notes):
+                            self.pressed_notes.pop(sn, None)
+                            if self.use_pc_audio:
+                                self.pc_synth.note_off(sn)
+                        self.sustained_notes.clear()
+                    self.sustain_down = down
         except Exception:
             pass
 
@@ -2122,6 +2218,86 @@ class PianoPracticaApp(Gtk.Window):
             cr.move_to(cx_ci - es.width / 2.0, cy_ci + 76.0)
             cr.show_text(sub_ci)
 
+        # Indicador visual de Pedal de Sustain MIDI (CC 64)
+        if self.sustain_down and roll_h > 60:
+            pw_p, ph_p = 74.0, 24.0
+            px_p = w - pw_p - 16.0
+            py_p = roll_h - ph_p - 10.0
+            rounded_rect(cr, px_p, py_p, pw_p, ph_p, 12.0)
+            cr.set_source_rgba(0.05, 0.08, 0.14, 0.85)
+            cr.fill_preserve()
+            cr.set_source_rgba(1.00, 0.84, 0.32, 0.92)
+            cr.set_line_width(1.5)
+            cr.stroke()
+            cr.select_font_face('Sans', cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
+            cr.set_font_size(10.5)
+            ep = cr.text_extents('PEDAL')
+            cr.set_source_rgb(1.00, 0.88, 0.45)
+            cr.move_to(px_p + (pw_p - ep.width) / 2.0, py_p + 16.0)
+            cr.show_text('PEDAL')
+
+        # Ventana flotante de Atajos de Teclado (? / F1)
+        if self.show_shortcuts_overlay:
+            cr.set_source_rgba(0.01, 0.02, 0.05, 0.68)
+            cr.rectangle(0, 0, w, h)
+            cr.fill()
+            sw, sh = min(560.0, w - 40.0), min(340.0, h - 40.0)
+            sx, sy = (w - sw) / 2.0, (h - sh) / 2.0
+            rounded_rect(cr, sx, sy, sw, sh, 16.0)
+            cr.set_source_rgba(0.05, 0.08, 0.14, 0.96)
+            cr.fill_preserve()
+            cr.set_source_rgba(0.22, 0.74, 0.97, 0.88)
+            cr.set_line_width(2.0)
+            cr.stroke()
+            cr.select_font_face('Sans', cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
+            cr.set_font_size(16.0)
+            cr.set_source_rgb(0.96, 0.98, 1.0)
+            cr.move_to(sx + 24.0, sy + 34.0)
+            cr.show_text('Atajos de Teclado · Piano Neón')
+            cr.set_font_size(11.0)
+            cr.set_source_rgba(0.58, 0.64, 0.74, 0.95)
+            cr.move_to(sx + sw - 120.0, sy + 32.0)
+            cr.show_text('Esc / ? cerrar')
+            left_col = [
+                ('Espacio', 'Iniciar / Pausar'),
+                ('R', 'Reiniciar canción'),
+                ('1 / 2 / 3', 'Práctica / Normal / Demo'),
+                ('L', 'Activar / desactivar bucle'),
+                ('← / →', 'Saltar 1 compás (Shift = 4)'),
+                ('+ / -', 'Subir / bajar velocidad'),
+                ('B', 'Abrir / cerrar Biblioteca'),
+            ]
+            right_col = [
+                ('T', 'Cambiar tema visual'),
+                ('H', 'Mostrar / ocultar HUD'),
+                ('P', 'Mostrar / ocultar Partitura'),
+                ('G', 'Estilo Pergamino / Oscura'),
+                ('M', 'Metrónomo y cuenta atrás'),
+                ('F', 'Mano fantasma (1 mano)'),
+                ('D', 'Bucle en compases difíciles'),
+            ]
+            for col_i, items in enumerate((left_col, right_col)):
+                cx_col = sx + 24.0 + col_i * (sw / 2.0 - 8.0)
+                for row_i, (k_txt, d_txt) in enumerate(items):
+                    ry = sy + 66.0 + row_i * 36.0
+                    rounded_rect(cr, cx_col, ry - 15.0, 68.0, 22.0, 6.0)
+                    cr.set_source_rgba(0.12, 0.18, 0.28, 0.95)
+                    cr.fill_preserve()
+                    cr.set_source_rgba(0.30, 0.45, 0.65, 0.75)
+                    cr.set_line_width(1.0)
+                    cr.stroke()
+                    cr.select_font_face('Sans', cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
+                    cr.set_font_size(10.5)
+                    ek = cr.text_extents(k_txt)
+                    cr.set_source_rgb(0.38, 0.88, 1.0)
+                    cr.move_to(cx_col + (68.0 - ek.width) / 2.0, ry)
+                    cr.show_text(k_txt)
+                    cr.select_font_face('Sans', cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_NORMAL)
+                    cr.set_font_size(11.5)
+                    cr.set_source_rgb(0.86, 0.90, 0.96)
+                    cr.move_to(cx_col + 78.0, ry)
+                    cr.show_text(d_txt)
+
         # Banner de porcentaje final motivacional en Modo Normal
         if self.mode == 'normal' and self.show_score_banner:
             bw_c, bh_c = 440.0, 175.0
@@ -2468,9 +2644,32 @@ class PianoPracticaApp(Gtk.Window):
             return False
 
         kv = event.keyval
+        if kv == Gdk.KEY_Escape:
+            if self.show_shortcuts_overlay:
+                self.show_shortcuts_overlay = False
+                self.canvas.queue_draw()
+                return True
+            if self.stack.get_visible_child_name() == 'biblioteca':
+                if hasattr(self, 'lib_search') and self.lib_search.get_text():
+                    self.lib_search.set_text('')
+                else:
+                    self.btn_library.set_active(False)
+                return True
+
+        if kv in (Gdk.KEY_question, Gdk.KEY_F1):
+            if self.stack.get_visible_child_name() == 'piano':
+                self._toggle_shortcuts_overlay()
+                return True
+
         if kv in (Gdk.KEY_b, Gdk.KEY_B):
             self.btn_library.set_active(not self.btn_library.get_active())
             return True
+
+        if self.stack.get_visible_child_name() == 'biblioteca':
+            if kv == Gdk.KEY_slash and hasattr(self, 'lib_search'):
+                self.lib_search.grab_focus()
+                return True
+            return False
 
         if self.stack.get_visible_child_name() != 'piano':
             return False
@@ -2682,8 +2881,24 @@ class PianoPracticaApp(Gtk.Window):
             self.stack.set_visible_child_name('piano')
         dialog.destroy()
 
+    def _guardar_preferencias(self):
+        self.settings.update(
+            theme_id=self.theme_id,
+            show_concert_hud=self.show_concert_hud,
+            show_staff=self.show_staff,
+            staff_style=self.staff_style,
+            roll_opacity=self.roll_opacity,
+            spanish_names=self.spanish_names,
+            ghost_hand=self.ghost_hand,
+            metronome_enabled=self.metronome_enabled,
+            auto_ramp=self.auto_ramp,
+            speed_pct=int(round(self.speed * 100)),
+            last_song_path=self.current_song_path or '',
+        )
+
     def al_cerrar(self, *_):
         self._volcar_errores_sesion()
+        self._guardar_preferencias()
         self.detener_notas_salida()
         self.pc_synth.stop()
         for port in (self.midi_in, self.midi_out):
