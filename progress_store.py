@@ -22,6 +22,9 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
     'auto_ramp': False,
     'speed_pct': 100,
     'last_song_path': '',
+    'piano_ratio': 0.21,
+    'staff_ratio': 0.34,
+    'lib_preview_width': 380,
 }
 
 

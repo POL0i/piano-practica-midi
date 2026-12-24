@@ -246,6 +246,14 @@ spinbutton button {
     border: none;
     padding: 2px 6px;
 }
+paned > separator {
+    background-color: #1e293b;
+    min-width: 5px;
+    min-height: 5px;
+}
+paned > separator:hover, paned > separator:active {
+    background-color: #38bdf8;
+}
 scale trough {
     background-color: #1e293b;
     border-radius: 4px;
@@ -372,6 +380,15 @@ class PianoPracticaApp(Gtk.Window):
         self._kb_cache_key: Tuple = ()
         self._note_starts: List[float] = []
         self._max_note_dur: float = 1.0
+        self.piano_ratio: float = max(0.13, min(0.45, float(self.settings.get('piano_ratio', 0.21))))
+        self.staff_ratio: float = max(0.16, min(0.55, float(self.settings.get('staff_ratio', 0.34))))
+        self.lib_preview_width: int = max(260, min(640, int(self.settings.get('lib_preview_width', 380))))
+        self._canvas_hover_split: Optional[str] = None
+        self._canvas_drag_split: Optional[str] = None
+        self._last_layout: Tuple[int, int, int] = (240, 140, 200)
+        self._lib_paned_init: bool = False
+        self._lib_paned_syncing: bool = False
+        self._lib_save_timer_id: int = 0
         self.progress = ProgressStore()
         self.session_bar_errors: Dict[int, int] = {}
         self._library_dirty: bool = False
@@ -621,6 +638,11 @@ class PianoPracticaApp(Gtk.Window):
         btn_hard_loop.connect('clicked', self.on_loop_hardest_bars)
         pop_box.pack_start(btn_hard_loop, False, False, 0)
 
+        btn_reset_layout = Gtk.Button(label='↕ Restablecer tamaños de paneles')
+        btn_reset_layout.set_tooltip_text('Restaura las alturas del Piano Roll, teclado y partitura, y el ancho de la biblioteca (o haz doble clic en un divisor)')
+        btn_reset_layout.connect('clicked', self.on_reset_layout)
+        pop_box.pack_start(btn_reset_layout, False, False, 0)
+
         row_midi = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         self.midi_lbl = Gtk.Label()
         row_midi.pack_start(self.midi_lbl, True, True, 0)
@@ -668,17 +690,27 @@ class PianoPracticaApp(Gtk.Window):
         piano_page.pack_start(self.timeline, False, False, 0)
 
         self.canvas = Gtk.DrawingArea()
-        self.canvas.add_events(Gdk.EventMask.BUTTON_PRESS_MASK | Gdk.EventMask.BUTTON_RELEASE_MASK)
+        self.canvas.add_events(
+            Gdk.EventMask.BUTTON_PRESS_MASK
+            | Gdk.EventMask.BUTTON_RELEASE_MASK
+            | Gdk.EventMask.POINTER_MOTION_MASK
+            | Gdk.EventMask.LEAVE_NOTIFY_MASK
+        )
         self.canvas.connect('draw', self.on_draw)
         self.canvas.connect('button-press-event', self.on_canvas_press)
+        self.canvas.connect('motion-notify-event', self.on_canvas_motion)
         self.canvas.connect('button-release-event', self.on_canvas_release)
+        self.canvas.connect('leave-notify-event', self.on_canvas_leave)
         piano_page.pack_start(self.canvas, True, True, 0)
 
         self.stack.add_named(piano_page, 'piano')
 
-        # Vista Biblioteca: Izquierda = Buscador + Tarjetas por sección | Derecha = Preview completo del MIDI
-        lib_paned = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
-        lib_paned.set_name('library_view')
+        # Vista Biblioteca redimensionable (Gtk.Paned): Tarjetas | Preview completo del MIDI
+        self.lib_paned = Gtk.Paned(orientation=Gtk.Orientation.HORIZONTAL)
+        self.lib_paned.set_name('library_view')
+        self.lib_paned.set_wide_handle(True)
+        self.lib_paned.connect('size-allocate', self._on_lib_paned_allocate)
+        self.lib_paned.connect('notify::position', self._on_lib_paned_pos_changed)
 
         lib_left = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
         filter_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
@@ -715,12 +747,13 @@ class PianoPracticaApp(Gtk.Window):
         self.lib_box.set_margin_end(16)
         lib_scroll.add(self.lib_box)
         lib_left.pack_start(lib_scroll, True, True, 0)
-        lib_paned.pack_start(lib_left, True, True, 0)
+        lib_left.set_size_request(320, -1)
+        self.lib_paned.pack1(lib_left, True, False)
 
         # Panel lateral de Previsualización de MIDI
         preview_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
         preview_box.set_name('preview_panel')
-        preview_box.set_size_request(380, -1)
+        preview_box.set_size_request(260, -1)
 
         self.prev_img = Gtk.Image()
         self.prev_img.set_size_request(110, 110)
@@ -760,8 +793,8 @@ class PianoPracticaApp(Gtk.Window):
         prev_actions.pack_start(btn_prev_demo, True, True, 0)
         preview_box.pack_end(prev_actions, False, False, 0)
 
-        lib_paned.pack_end(preview_box, False, False, 0)
-        self.stack.add_named(lib_paned, 'biblioteca')
+        self.lib_paned.pack2(preview_box, False, False)
+        self.stack.add_named(self.lib_paned, 'biblioteca')
 
     def _cargar_portada_pixbuf(self, filename: str, max_sz: int = 64) -> Optional[GdkPixbuf.Pixbuf]:
         key = (filename, max_sz)
@@ -1818,18 +1851,61 @@ class PianoPracticaApp(Gtk.Window):
         cr.move_to(w - pad_x - e_h.width, top_y + 46.0)
         cr.show_text(hand_lbl)
 
+    def _calcular_layout_canvas(self, h: int) -> Tuple[int, int, int]:
+        min_roll = 110
+        min_piano = 96
+        min_staff = 115
+        if self.show_staff and h >= (min_roll + min_piano + min_staff):
+            staff_h = int(round(h * self.staff_ratio))
+            staff_h = max(min_staff, min(staff_h, h - min_roll - min_piano))
+            piano_h = int(round(h * self.piano_ratio))
+            piano_h = max(min_piano, min(piano_h, h - min_roll - staff_h))
+            roll_h = max(min_roll, h - piano_h - staff_h)
+        else:
+            staff_h = 0
+            piano_h = int(round(h * self.piano_ratio))
+            piano_h = max(min_piano, min(piano_h, max(min_piano, h - min_roll)))
+            roll_h = max(1, h - piano_h)
+        return roll_h, piano_h, staff_h
+
+    def _draw_splitter_handle(
+        self,
+        cr: cairo.Context,
+        w: float,
+        y: float,
+        active: bool,
+        hovered: bool,
+        accent_rgb: Tuple[float, float, float],
+    ):
+        ar, ag, ab = accent_rgb
+        if active or hovered:
+            cr.set_source_rgba(ar, ag, ab, 0.22 if active else 0.14)
+            cr.rectangle(0, y - 3.5, w, 7.0)
+            cr.fill()
+            cr.set_source_rgba(ar, ag, ab, 0.92 if active else 0.65)
+            cr.set_line_width(2.0 if active else 1.4)
+            cr.move_to(0, y)
+            cr.line_to(w, y)
+            cr.stroke()
+        gw = 66.0 if (active or hovered) else 46.0
+        gh = 6.0 if (active or hovered) else 4.0
+        gx = (w - gw) * 0.5
+        gy = y - gh * 0.5
+        rounded_rect(cr, gx, gy, gw, gh, gh * 0.5)
+        if active:
+            cr.set_source_rgba(ar, ag, ab, 0.95)
+        elif hovered:
+            cr.set_source_rgba(ar, ag, ab, 0.78)
+        else:
+            cr.set_source_rgba(0.60, 0.70, 0.84, 0.30)
+        cr.fill()
+
     def on_draw(self, widget, cr: cairo.Context):
         w = widget.get_allocated_width()
         h = widget.get_allocated_height()
 
-        if self.show_staff and h >= 420:
-            staff_h = max(165, int(h * 0.34))
-            piano_h = max(112, int(h * 0.21))
-            roll_h = max(120, h - piano_h - staff_h)
-        else:
-            staff_h = 0
-            piano_h = max(140, int(h * 0.25))
-            roll_h = max(1, h - piano_h)
+        roll_h, piano_h, staff_h = self._calcular_layout_canvas(h)
+        self._last_layout = (roll_h, piano_h, staff_h)
         theme = THEMES.get(self.theme_id, THEMES['eclipse'])
 
         bg_surf = self._ensure_bg_cache(w, roll_h)
@@ -2231,6 +2307,50 @@ class PianoPracticaApp(Gtk.Window):
                 loop_end_bar=self.loop_end_bar,
                 bars_per_system=4,
             )
+
+        # Divisores horizontales arrastrables (Piano Roll <-> Teclado <-> Partitura)
+        accent_rgb = theme['right']
+        self._draw_splitter_handle(
+            cr,
+            float(w),
+            float(roll_h),
+            active=(self._canvas_drag_split == 'roll_kb'),
+            hovered=(self._canvas_hover_split == 'roll_kb'),
+            accent_rgb=accent_rgb,
+        )
+        if staff_h > 0:
+            self._draw_splitter_handle(
+                cr,
+                float(w),
+                float(roll_h + piano_h),
+                active=(self._canvas_drag_split == 'kb_staff'),
+                hovered=(self._canvas_hover_split == 'kb_staff'),
+                accent_rgb=accent_rgb,
+            )
+        if self._canvas_drag_split is not None and h > 0:
+            p_roll = int(round(roll_h * 100.0 / h))
+            p_kb = int(round(piano_h * 100.0 / h))
+            if staff_h > 0:
+                p_st = max(0, 100 - p_roll - p_kb)
+                badge = f'Roll {p_roll}% · Teclado {p_kb}% · Partitura {p_st}%'
+            else:
+                badge = f'Roll {p_roll}% · Teclado {p_kb}%'
+            cr.select_font_face('Sans', cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
+            cr.set_font_size(11.5)
+            bext = cr.text_extents(badge)
+            bw, bh = bext.width + 20.0, 24.0
+            bx = w - bw - 14.0
+            by = (float(roll_h) if self._canvas_drag_split == 'roll_kb' else float(roll_h + piano_h)) - bh - 8.0
+            by = max(8.0, min(float(h) - bh - 8.0, by))
+            rounded_rect(cr, bx, by, bw, bh, 12.0)
+            cr.set_source_rgba(0.04, 0.07, 0.13, 0.90)
+            cr.fill_preserve()
+            cr.set_source_rgba(*accent_rgb, 0.85)
+            cr.set_line_width(1.2)
+            cr.stroke()
+            cr.set_source_rgba(0.95, 0.98, 1.0, 0.96)
+            cr.move_to(bx + 10.0, by + 16.0)
+            cr.show_text(badge)
 
         # Feedback flotante de ritmo (PERFECTO / TEMPRANO / TARDE)
         if self.timing_feedback is not None and roll_h > 90:
@@ -2707,7 +2827,97 @@ class PianoPracticaApp(Gtk.Window):
                     return n
         return None
 
+    def _on_lib_paned_allocate(self, paned, alloc):
+        if not self._lib_paned_init and alloc.width > 400:
+            self._lib_paned_init = True
+            self._lib_paned_syncing = True
+            pos = max(320, alloc.width - self.lib_preview_width)
+            paned.set_position(pos)
+            self._lib_paned_syncing = False
+
+    def _on_lib_paned_pos_changed(self, paned, _pspec):
+        if self._lib_paned_syncing or not self._lib_paned_init:
+            return
+        alloc_w = paned.get_allocated_width()
+        if alloc_w <= 400:
+            return
+        pw = max(260, min(640, alloc_w - paned.get_position()))
+        if pw == self.lib_preview_width:
+            return
+        self.lib_preview_width = pw
+        if self._lib_save_timer_id:
+            GLib.source_remove(self._lib_save_timer_id)
+        self._lib_save_timer_id = GLib.timeout_add(260, self._guardar_ancho_biblioteca)
+
+    def _guardar_ancho_biblioteca(self):
+        self._lib_save_timer_id = 0
+        self.settings.update(lib_preview_width=int(self.lib_preview_width))
+        return False
+
+    def on_reset_layout(self, _btn=None):
+        self.piano_ratio = 0.21
+        self.staff_ratio = 0.34
+        self.lib_preview_width = 380
+        self.settings.update(
+            piano_ratio=self.piano_ratio,
+            staff_ratio=self.staff_ratio,
+            lib_preview_width=self.lib_preview_width,
+        )
+        if hasattr(self, 'lib_paned'):
+            alloc_w = self.lib_paned.get_allocated_width()
+            if alloc_w > 400:
+                self._lib_paned_syncing = True
+                self.lib_paned.set_position(max(320, alloc_w - self.lib_preview_width))
+                self._lib_paned_syncing = False
+        self._show_toast('↕ Tamaños de paneles restablecidos', (0.22, 0.78, 1.00))
+        self.canvas.queue_draw()
+
+    def _splitter_en_y(self, y: float) -> Optional[str]:
+        h = self.canvas.get_allocated_height()
+        if h <= 0:
+            return None
+        roll_h, piano_h, staff_h = self._calcular_layout_canvas(h)
+        if staff_h > 0 and abs(y - (roll_h + piano_h)) <= 7.0:
+            return 'kb_staff'
+        if abs(y - roll_h) <= 7.0:
+            return 'roll_kb'
+        return None
+
+    def _set_canvas_cursor(self, cursor_name: Optional[str]):
+        win = self.canvas.get_window()
+        if win is None:
+            return
+        if cursor_name is None:
+            win.set_cursor(None)
+            return
+        display = win.get_display()
+        cur = Gdk.Cursor.new_from_name(display, cursor_name)
+        if cur is None:
+            cur = Gdk.Cursor.new_for_display(display, Gdk.CursorType.SB_V_DOUBLE_ARROW)
+        win.set_cursor(cur)
+
     def on_canvas_press(self, widget, event):
+        if event.button == 1:
+            split = self._splitter_en_y(event.y)
+            if split is not None:
+                if event.type == Gdk.EventType._2BUTTON_PRESS:
+                    if split == 'roll_kb':
+                        self.piano_ratio = 0.21
+                    else:
+                        self.staff_ratio = 0.34
+                    self._canvas_drag_split = None
+                    self.settings.update(
+                        piano_ratio=round(self.piano_ratio, 4),
+                        staff_ratio=round(self.staff_ratio, 4),
+                    )
+                    self._show_toast('↕ Altura restablecida', (0.22, 0.78, 1.00))
+                    self.canvas.queue_draw()
+                    return True
+                self._canvas_drag_split = split
+                self._canvas_hover_split = split
+                self._set_canvas_cursor('row-resize')
+                self.canvas.queue_draw()
+                return True
         n = self._nota_en_punto(event.x, event.y)
         if n is not None:
             self._procesar_nota_pulsada(n)
@@ -2715,7 +2925,55 @@ class PianoPracticaApp(Gtk.Window):
                 self.pc_synth.note_on(n, 85)
             self.canvas.queue_draw()
 
+    def on_canvas_motion(self, widget, event):
+        h = widget.get_allocated_height()
+        if h <= 0:
+            return False
+        if self._canvas_drag_split is not None:
+            min_roll = 110
+            min_piano = 96
+            min_staff = 115
+            roll_h, piano_h, staff_h = self._calcular_layout_canvas(h)
+            if self._canvas_drag_split == 'roll_kb':
+                max_piano = max(min_piano, h - staff_h - min_roll)
+                new_piano = max(min_piano, min(max_piano, int(round((h - staff_h) - event.y))))
+                self.piano_ratio = max(0.13, min(0.45, new_piano / float(h)))
+            elif self._canvas_drag_split == 'kb_staff' and staff_h > 0:
+                max_staff = max(min_staff, h - min_roll - min_piano)
+                new_staff = max(min_staff, min(max_staff, int(round(h - event.y))))
+                self.staff_ratio = max(0.16, min(0.55, new_staff / float(h)))
+                # Si el roll llega al mínimo, ajustar ligeramente el teclado para no desbordar
+                if h - new_staff - piano_h < min_roll:
+                    adj_piano = max(min_piano, h - new_staff - min_roll)
+                    self.piano_ratio = max(0.13, min(0.45, adj_piano / float(h)))
+            self.canvas.queue_draw()
+            return True
+
+        hover = self._splitter_en_y(event.y)
+        if hover != self._canvas_hover_split:
+            self._canvas_hover_split = hover
+            self._set_canvas_cursor('row-resize' if hover is not None else None)
+            self.canvas.queue_draw()
+        return False
+
+    def on_canvas_leave(self, widget, event):
+        if self._canvas_drag_split is None and self._canvas_hover_split is not None:
+            self._canvas_hover_split = None
+            self._set_canvas_cursor(None)
+            self.canvas.queue_draw()
+        return False
+
     def on_canvas_release(self, widget, event):
+        if self._canvas_drag_split is not None:
+            self._canvas_drag_split = None
+            self.settings.update(
+                piano_ratio=round(self.piano_ratio, 4),
+                staff_ratio=round(self.staff_ratio, 4),
+            )
+            self._canvas_hover_split = self._splitter_en_y(event.y)
+            self._set_canvas_cursor('row-resize' if self._canvas_hover_split is not None else None)
+            self.canvas.queue_draw()
+            return True
         for n in list(self.pressed_notes.keys()):
             if self.use_pc_audio:
                 self.pc_synth.note_off(n)
