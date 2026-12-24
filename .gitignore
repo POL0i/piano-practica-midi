@@ -15,4 +15,10 @@ portadas/
 # Temporales / SO / IDE
 .DS_Store
 *.tmp
+*.patch
 .vscode/
+
+# Rust / binarios nativos / SoundFonts
+target/
+*.so
+*.sf2
