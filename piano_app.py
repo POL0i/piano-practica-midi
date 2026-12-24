@@ -27,6 +27,22 @@ MIN_NOTE = 36   # C2 (teclado 61 teclas PSR-E413)
 MAX_NOTE = 96   # C7
 BLACK_OFFSETS = {1, 3, 6, 8, 10}
 
+# Mapa QWERTY de 2 octavas para Modo Teclado PC (semitono relativo a C3=48)
+QWERTY_PIANO_MAP: Dict[int, Tuple[int, str]] = {
+    # Octava inferior (C3..B3)
+    Gdk.KEY_z: (0, 'Z'), Gdk.KEY_s: (1, 'S'), Gdk.KEY_x: (2, 'X'),
+    Gdk.KEY_d: (3, 'D'), Gdk.KEY_c: (4, 'C'), Gdk.KEY_v: (5, 'V'),
+    Gdk.KEY_g: (6, 'G'), Gdk.KEY_b: (7, 'B'), Gdk.KEY_h: (8, 'H'),
+    Gdk.KEY_n: (9, 'N'), Gdk.KEY_j: (10, 'J'), Gdk.KEY_m: (11, 'M'),
+    # Octava superior (C4..E5)
+    Gdk.KEY_q: (12, 'Q'), Gdk.KEY_2: (13, '2'), Gdk.KEY_w: (14, 'W'),
+    Gdk.KEY_3: (15, '3'), Gdk.KEY_e: (16, 'E'), Gdk.KEY_r: (17, 'R'),
+    Gdk.KEY_5: (18, '5'), Gdk.KEY_t: (19, 'T'), Gdk.KEY_6: (20, '6'),
+    Gdk.KEY_y: (21, 'Y'), Gdk.KEY_7: (22, '7'), Gdk.KEY_u: (23, 'U'),
+    Gdk.KEY_i: (24, 'I'), Gdk.KEY_9: (25, '9'), Gdk.KEY_o: (26, 'O'),
+    Gdk.KEY_0: (27, '0'), Gdk.KEY_p: (28, 'P'),
+}
+
 COL_LEFT = (1.00, 0.14, 0.24)    # Rojo neón (Mano Izquierda)
 COL_RIGHT = (0.00, 0.88, 1.00)   # Cian eléctrico (Mano Derecha)
 COL_HIT = (1.00, 0.82, 0.25)     # Dorado acierto
@@ -211,6 +227,27 @@ button:hover, combobox button:hover {
     border-color: #38bdf8;
     background-color: #17253b;
 }
+#pc_mode_pill {
+    background-color: #111827;
+    border: 1px solid #334155;
+    border-radius: 999px;
+    padding: 4px 11px;
+    color: #94a3b8;
+    font-weight: 700;
+}
+#pc_mode_pill:hover {
+    border-color: #38bdf8;
+    color: #f8fafc;
+}
+#pc_mode_pill:checked {
+    background-color: #1e293b;
+    border-color: #fbbf24;
+    color: #fde68a;
+}
+#pc_mode_pill.midi-ok {
+    border-color: #10b981;
+    color: #6ee7b7;
+}
 /* Menús, popovers y controles */
 menu, .menu, .context-menu {
     background-color: #0f172a;
@@ -309,6 +346,7 @@ class PianoPracticaApp(Gtk.Window):
         self.set_default_size(1280, 780)
         self.connect('destroy', self.al_cerrar)
         self.connect('key-press-event', self.on_key_press)
+        self.connect('key-release-event', self.on_key_release)
 
         css_prov = Gtk.CssProvider()
         css_prov.load_from_data(APP_CSS)
@@ -389,6 +427,15 @@ class PianoPracticaApp(Gtk.Window):
         self._lib_paned_init: bool = False
         self._lib_paned_syncing: bool = False
         self._lib_save_timer_id: int = 0
+        self.pc_keyboard_mode: bool = False
+        self.pc_octave_shift: int = 0
+        self._qwerty_held: Dict[int, int] = {}
+        self._mouse_note: Optional[int] = None
+        self._key_press_anim: Dict[int, float] = {}
+        self._key_press_color: Dict[int, Tuple[float, float, float]] = {}
+        self._anim_clock: float = 0.0
+        self._viz_bars: List[float] = [0.0] * 16
+        self._timeline_hover_x: Optional[float] = None
         self.progress = ProgressStore()
         self.session_bar_errors: Dict[int, int] = {}
         self._library_dirty: bool = False
@@ -661,6 +708,12 @@ class PianoPracticaApp(Gtk.Window):
         btn_help.connect('clicked', lambda *_: self._toggle_shortcuts_overlay())
         topbar.pack_start(btn_help, False, False, 0)
 
+        self.btn_pc_mode = Gtk.ToggleButton(label='💻 Modo PC')
+        self.btn_pc_mode.set_name('pc_mode_pill')
+        self.btn_pc_mode.set_tooltip_text('Activa el teclado QWERTY de 2 octavas (atajo: K · Octava: [ / ]) y glissando con ratón')
+        self.btn_pc_mode.connect('toggled', self.on_pc_mode_toggled)
+        topbar.pack_start(self.btn_pc_mode, False, False, 2)
+
         self.info_lbl = Gtk.Label()
         self.info_lbl.set_halign(Gtk.Align.END)
         topbar.pack_end(self.info_lbl, True, True, 6)
@@ -679,6 +732,7 @@ class PianoPracticaApp(Gtk.Window):
             Gdk.EventMask.BUTTON_PRESS_MASK
             | Gdk.EventMask.BUTTON_RELEASE_MASK
             | Gdk.EventMask.POINTER_MOTION_MASK
+            | Gdk.EventMask.LEAVE_NOTIFY_MASK
         )
         self.timeline.set_tooltip_text(
             'Clic/arrastrar: mover posición · Shift+arrastrar o clic derecho: crear bucle [A–B] · Arrastra manijas A/B'
@@ -687,6 +741,7 @@ class PianoPracticaApp(Gtk.Window):
         self.timeline.connect('button-press-event', self.on_timeline_press)
         self.timeline.connect('motion-notify-event', self.on_timeline_motion)
         self.timeline.connect('button-release-event', self.on_timeline_release)
+        self.timeline.connect('leave-notify-event', self.on_timeline_leave)
         piano_page.pack_start(self.timeline, False, False, 0)
 
         self.canvas = Gtk.DrawingArea()
@@ -1159,6 +1214,18 @@ class PianoPracticaApp(Gtk.Window):
             self.chk_pc_audio.set_active(True)
 
         self.midi_lbl.set_markup(f'<b>{GLib.markup_escape_text(self.midi_port_name)}</b>')
+        if hasattr(self, 'btn_pc_mode'):
+            ctx = self.btn_pc_mode.get_style_context()
+            if self.midi_in is not None:
+                ctx.add_class('midi-ok')
+                lbl_p = '🎹 MIDI · QWERTY' if self.pc_keyboard_mode else '🎹 MIDI'
+                self.btn_pc_mode.set_label(lbl_p)
+                self.btn_pc_mode.set_tooltip_text(f'{self.midi_port_name} · Clic o tecla K para activar teclado QWERTY')
+            else:
+                ctx.remove_class('midi-ok')
+                lbl_p = '⌨ QWERTY ON' if self.pc_keyboard_mode else '💻 Modo PC'
+                self.btn_pc_mode.set_label(lbl_p)
+                self.btn_pc_mode.set_tooltip_text('Sin teclado MIDI · Clic o tecla K para tocar 2 octavas con QWERTY (Z–M / Q–P)')
 
     def _forzar_voz_piano_yamaha(self):
         if self.midi_out is None:
@@ -1557,6 +1624,35 @@ class PianoPracticaApp(Gtk.Window):
                         self._library_dirty = True
                         self.show_score_banner = True
 
+        # Animaciones suaves por frame: reloj visual, easing de teclas 3D y barras Demo
+        self._anim_clock += dt
+        for kn, kcol in self.pressed_notes.items():
+            self._key_press_anim[kn] = min(1.0, self._key_press_anim.get(kn, 0.0) + dt * 18.0)
+            self._key_press_color[kn] = kcol
+        for kn in list(self._key_press_anim.keys()):
+            if kn not in self.pressed_notes:
+                nv = self._key_press_anim[kn] - dt * 11.0
+                if nv <= 0.01:
+                    del self._key_press_anim[kn]
+                    self._key_press_color.pop(kn, None)
+                else:
+                    self._key_press_anim[kn] = nv
+        if self.mode == 'demo' and self.playing:
+            targets = [0.0] * 16
+            for kn in self.pressed_notes:
+                idx_b = max(0, min(15, int((kn - MIN_NOTE) * 16 / max(1, (MAX_NOTE - MIN_NOTE + 1)))))
+                targets[idx_b] = min(1.0, targets[idx_b] + 0.72)
+                if idx_b > 0:
+                    targets[idx_b - 1] = min(1.0, targets[idx_b - 1] + 0.25)
+                if idx_b < 15:
+                    targets[idx_b + 1] = min(1.0, targets[idx_b + 1] + 0.25)
+            for bi in range(16):
+                cur = self._viz_bars[bi]
+                tgt = targets[bi]
+                self._viz_bars[bi] = cur + (tgt - cur) * min(1.0, dt * (16.0 if tgt > cur else 7.5))
+        elif any(v > 0.01 for v in self._viz_bars):
+            self._viz_bars = [max(0.0, v - dt * 4.5) for v in self._viz_bars]
+
         self.actualizar_info()
         if self.stack.get_visible_child_name() == 'piano':
             self.canvas.queue_draw()
@@ -1912,6 +2008,37 @@ class PianoPracticaApp(Gtk.Window):
         cr.set_source_surface(bg_surf, 0, 0)
         cr.paint()
 
+        # Pulso dinámico suave en la corona del eclipse (reactivo a las notas activas)
+        if self.theme_id == 'eclipse' and roll_h >= 140:
+            cx_e = w * 0.5
+            cy_e = roll_h * 0.34
+            er_e = max(26.0, min(w * 0.075, roll_h * 0.23))
+            breath = 0.5 + 0.5 * math.sin(self._anim_clock * 2.1)
+            energy = min(1.0, len(self.pressed_notes) * 0.16)
+            pulse_a = 0.05 + 0.07 * breath + 0.14 * energy
+            p_rad = cairo.RadialGradient(cx_e, cy_e, er_e * 0.92, cx_e, cy_e, er_e * (2.6 + 0.45 * energy))
+            p_rad.add_color_stop_rgba(0.0, 1.00, 0.86, 0.42, pulse_a)
+            p_rad.add_color_stop_rgba(0.45, 0.98, 0.56, 0.14, pulse_a * 0.45)
+            p_rad.add_color_stop_rgba(1.0, 0.0, 0.0, 0.0, 0.0)
+            cr.set_source(p_rad)
+            cr.rectangle(0, 0, w, roll_h)
+            cr.fill()
+
+        # Visualizador sutil de espectro en modo Demo
+        if roll_h >= 150 and any(v > 0.02 for v in self._viz_bars):
+            vw = min(220.0, w * 0.28)
+            vx0 = (w - vw) * 0.5
+            vy_base = 34.0
+            bar_step = vw / 16.0
+            ar, ag, ab = theme['right']
+            for bi, val in enumerate(self._viz_bars):
+                bh_v = max(2.0, val * 22.0)
+                bx_v = vx0 + bi * bar_step + 2.0
+                bw_v = max(3.0, bar_step - 4.0)
+                rounded_rect(cr, bx_v, vy_base - bh_v, bw_v, bh_v, 2.0)
+                cr.set_source_rgba(ar, ag, ab, 0.20 + 0.55 * val)
+                cr.fill()
+
         cr.set_source_rgb(0.03, 0.035, 0.045)
         cr.rectangle(0, roll_h, w, piano_h)
         cr.fill()
@@ -2018,9 +2145,11 @@ class PianoPracticaApp(Gtk.Window):
                 r_c, g_c, b_c = theme['hit'] if already_hit else (theme['left'] if n.hand == 'left' else theme['right'])
                 alpha = (0.92 if activo else 0.16) * self.roll_opacity
 
+                vel_f = max(0.38, min(1.0, getattr(n, 'velocity', 85) / 127.0))
                 if activo:
-                    rounded_rect(cr, bx - 2.5, y_top - 2.5, bw + 5.0, bar_h + 5.0, 8.0)
-                    cr.set_source_rgba(r_c, g_c, b_c, 0.22 * self.roll_opacity)
+                    pad_g = 2.0 + 2.2 * vel_f
+                    rounded_rect(cr, bx - pad_g, y_top - pad_g, bw + pad_g * 2.0, bar_h + pad_g * 2.0, 8.5)
+                    cr.set_source_rgba(r_c, g_c, b_c, (0.14 + 0.22 * vel_f) * self.roll_opacity)
                     cr.fill()
 
                 rounded_rect(cr, bx, y_top, bw, bar_h, 6.0)
@@ -2187,7 +2316,12 @@ class PianoPracticaApp(Gtk.Window):
         cr.set_source_surface(self._kb_cache, 0, roll_h)
         cr.paint()
 
-        active_keys = set(self.pressed_notes.keys()) | target_notes | set(self.wrong_flash_notes.keys())
+        active_keys = (
+            set(self.pressed_notes.keys())
+            | set(self._key_press_anim.keys())
+            | target_notes
+            | set(self.wrong_flash_notes.keys())
+        )
         dirty_blacks: Set[int] = set()
         for n in active_keys:
             if n not in self.key_rects:
@@ -2197,17 +2331,22 @@ class PianoPracticaApp(Gtk.Window):
                 continue
             kx, ky, kw, kh = self.key_rects[n]
             kh_vis = max(20.0, kh - felt_h)
-            pressed = n in self.pressed_notes
-            dy = 2.5 if pressed else 0.0
+            press_amt = self._key_press_anim.get(n, 1.0 if n in self.pressed_notes else 0.0)
+            pressed = (n in self.pressed_notes) or (press_amt > 0.04)
+            dy = 2.8 * press_amt
 
             if n in self.wrong_flash_notes:
                 cr.set_source_rgb(0.95, 0.25, 0.25)
             elif pressed:
-                rc, gc, bc = self.pressed_notes[n]
+                rc, gc, bc = self.pressed_notes.get(n) or self._key_press_color.get(n, theme['right'])
+                br, bg_c, bb = (0.94, 0.92, 0.88) if theme['ivory'] else (0.94, 0.96, 0.99)
+                mix_r = br + (rc - br) * press_amt
+                mix_g = bg_c + (gc - bg_c) * press_amt
+                mix_b = bb + (bc - bb) * press_amt
                 kgrad = cairo.LinearGradient(kx, key_top_y + dy, kx, key_top_y + kh_vis)
-                kgrad.add_color_stop_rgb(0.0, rc * 0.85, gc * 0.85, bc * 0.85)
-                kgrad.add_color_stop_rgb(0.45, min(1.0, rc + 0.22), min(1.0, gc + 0.22), min(1.0, bc + 0.22))
-                kgrad.add_color_stop_rgb(1.0, min(1.0, rc + 0.38), min(1.0, gc + 0.38), min(1.0, bc + 0.38))
+                kgrad.add_color_stop_rgb(0.0, mix_r * 0.85, mix_g * 0.85, mix_b * 0.85)
+                kgrad.add_color_stop_rgb(0.45, min(1.0, mix_r + 0.18), min(1.0, mix_g + 0.18), min(1.0, mix_b + 0.18))
+                kgrad.add_color_stop_rgb(1.0, min(1.0, mix_r + 0.32), min(1.0, mix_g + 0.32), min(1.0, mix_b + 0.32))
                 cr.set_source(kgrad)
             elif n in target_notes and n in self.step_satisfied_notes:
                 cr.set_source_rgb(*theme['hit'])
@@ -2242,20 +2381,24 @@ class PianoPracticaApp(Gtk.Window):
         for n in dirty_blacks:
             kx, ky, kw, kh = self.key_rects[n]
             kh_vis = max(16.0, kh - felt_h)
-            pressed = n in self.pressed_notes
-            dy = 2.0 if pressed else 0.0
+            press_amt = self._key_press_anim.get(n, 1.0 if n in self.pressed_notes else 0.0)
+            pressed = (n in self.pressed_notes) or (press_amt > 0.04)
+            dy = 2.2 * press_amt
 
-            cr.set_source_rgba(0.0, 0.0, 0.0, 0.32 if not pressed else 0.16)
+            cr.set_source_rgba(0.0, 0.0, 0.0, 0.32 - 0.16 * press_amt)
             rounded_rect(cr, kx + 2.5, key_top_y + 3.0, kw, kh_vis + 2.0, 3.0)
             cr.fill()
 
             if n in self.wrong_flash_notes:
                 cr.set_source_rgb(0.90, 0.18, 0.18)
             elif pressed:
-                rc, gc, bc = self.pressed_notes[n]
+                rc, gc, bc = self.pressed_notes.get(n) or self._key_press_color.get(n, theme['right'])
+                mr = 0.10 + (rc - 0.10) * press_amt
+                mg = 0.11 + (gc - 0.11) * press_amt
+                mb = 0.14 + (bc - 0.14) * press_amt
                 bgrad = cairo.LinearGradient(kx, key_top_y + dy, kx, key_top_y + kh_vis)
-                bgrad.add_color_stop_rgb(0.0, rc * 0.75, gc * 0.75, bc * 0.75)
-                bgrad.add_color_stop_rgb(1.0, rc, gc, bc)
+                bgrad.add_color_stop_rgb(0.0, mr * 0.75, mg * 0.75, mb * 0.75)
+                bgrad.add_color_stop_rgb(1.0, mr, mg, mb)
                 cr.set_source(bgrad)
             elif n in target_notes and n in self.step_satisfied_notes:
                 cr.set_source_rgb(*theme['hit'])
@@ -2286,6 +2429,44 @@ class PianoPracticaApp(Gtk.Window):
             cr.set_source_rgba(1.0, 1.0, 1.0, 0.92 if n in target_notes or pressed else 0.55)
             cr.move_to(kx + (kw - bext.width) / 2.0, key_top_y + kh_vis - 8 + (1.0 if pressed else 0.0))
             cr.show_text(btxt)
+
+        # Reflejo luminoso sutil sobre el fieltro al pulsar teclas
+        for kn, kcol in self.pressed_notes.items():
+            if kn not in self.key_rects:
+                continue
+            kx, _, kw, _ = self.key_rects[kn]
+            fglow = cairo.RadialGradient(kx + kw * 0.5, roll_h + 2.5, 1.0, kx + kw * 0.5, roll_h + 2.5, max(14.0, kw * 0.95))
+            fglow.add_color_stop_rgba(0.0, *kcol, 0.55)
+            fglow.add_color_stop_rgba(1.0, *kcol, 0.0)
+            cr.set_source(fglow)
+            cr.rectangle(kx - kw * 0.5, roll_h - 4.0, kw * 2.0, 12.0)
+            cr.fill()
+
+        # Etiquetas QWERTY discretas sobre las teclas cuando Modo Teclado PC está activo
+        if self.pc_keyboard_mode:
+            base_c = 48 + self.pc_octave_shift
+            cr.select_font_face('Sans', cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
+            for semi, q_lbl in QWERTY_PIANO_MAP.values():
+                pn = base_c + semi
+                if pn not in self.key_rects:
+                    continue
+                kx, _, kw, kh = self.key_rects[pn]
+                is_b = is_black(pn)
+                cr.set_font_size(8.5 if is_b else 10.0)
+                qext = cr.text_extents(q_lbl)
+                bw_q = max(13.0, qext.width + 6.0)
+                bh_q = 13.0 if is_b else 15.0
+                qx = kx + (kw - bw_q) * 0.5
+                qy = (key_top_y + 7.0) if is_b else (key_top_y + kh - felt_h - 38.0)
+                rounded_rect(cr, qx, qy, bw_q, bh_q, 3.5)
+                cr.set_source_rgba(0.06, 0.10, 0.18, 0.86 if not is_b else 0.90)
+                cr.fill_preserve()
+                cr.set_source_rgba(0.98, 0.78, 0.24, 0.75)
+                cr.set_line_width(0.9)
+                cr.stroke()
+                cr.set_source_rgba(0.99, 0.90, 0.55, 0.96)
+                cr.move_to(qx + (bw_q - qext.width) * 0.5, qy + bh_q - 3.5)
+                cr.show_text(q_lbl)
 
         # Panel colapsable de Partitura sincronizada (Clave de Sol y Fa)
         if staff_h > 0:
@@ -2757,6 +2938,37 @@ class PianoPracticaApp(Gtk.Window):
         cr.set_source_rgb(0.45, 0.93, 1.0)
         cr.fill()
 
+        # Tooltip flotante al pasar el ratón sobre la barra de tiempo
+        if self._timeline_hover_x is not None and self.song and self.song.duration > 0:
+            hx = max(pad_x, min(w - pad_x, self._timeline_hover_x))
+            ht = self._timeline_x_to_time(hx, w)
+            hm = self._time_to_measure(ht)
+            mins = int(ht) // 60
+            secs = int(ht) % 60
+            errs = self.progress.obtener_errores_compas(self._song_key()).get(hm, 0) + self.session_bar_errors.get(hm, 0)
+            tip = f'c.{hm} · {mins}:{secs:02d}' + (f' · {errs} fallos' if errs > 0 else '')
+            cr.set_source_rgba(1.0, 1.0, 1.0, 0.45)
+            cr.set_line_width(1.0)
+            cr.move_to(hx, bar_y)
+            cr.line_to(hx, bar_y + bar_h)
+            cr.stroke()
+            cr.select_font_face('Sans', cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
+            cr.set_font_size(10.0)
+            text = cr.text_extents(tip)
+            tw = text.width + 14.0
+            th = 17.0
+            tx = max(pad_x, min(w - pad_x - tw, hx - tw * 0.5))
+            ty = max(2.0, bar_y + (bar_h - th) * 0.5)
+            rounded_rect(cr, tx, ty, tw, th, 8.0)
+            cr.set_source_rgba(0.04, 0.07, 0.13, 0.92)
+            cr.fill_preserve()
+            cr.set_source_rgba(0.22, 0.78, 1.0, 0.85)
+            cr.set_line_width(1.0)
+            cr.stroke()
+            cr.set_source_rgba(0.95, 0.98, 1.0, 0.96)
+            cr.move_to(tx + 7.0, ty + 12.2)
+            cr.show_text(tip)
+
     def on_timeline_press(self, widget, event):
         if not self.song or self.song.duration <= 0:
             return False
@@ -2790,7 +3002,9 @@ class PianoPracticaApp(Gtk.Window):
         return True
 
     def on_timeline_motion(self, widget, event):
+        self._timeline_hover_x = event.x
         if not self._timeline_drag_mode or not self.song or self.song.duration <= 0:
+            self.timeline.queue_draw()
             return False
         w = widget.get_allocated_width()
         t = self._timeline_x_to_time(event.x, w)
@@ -2813,6 +3027,11 @@ class PianoPracticaApp(Gtk.Window):
     def on_timeline_release(self, widget, event):
         self._timeline_drag_mode = None
         return True
+
+    def on_timeline_leave(self, widget, event):
+        self._timeline_hover_x = None
+        self.timeline.queue_draw()
+        return False
 
     def _nota_en_punto(self, x: float, y: float) -> Optional[int]:
         for n in range(MIN_NOTE, MAX_NOTE + 1):
@@ -2920,8 +3139,9 @@ class PianoPracticaApp(Gtk.Window):
                 return True
         n = self._nota_en_punto(event.x, event.y)
         if n is not None:
+            self._mouse_note = n
             self._procesar_nota_pulsada(n)
-            if self.use_pc_audio:
+            if self.use_pc_audio or self.midi_out is None:
                 self.pc_synth.note_on(n, 85)
             self.canvas.queue_draw()
 
@@ -2949,6 +3169,21 @@ class PianoPracticaApp(Gtk.Window):
             self.canvas.queue_draw()
             return True
 
+        if self._mouse_note is not None:
+            n = self._nota_en_punto(event.x, event.y)
+            if n != self._mouse_note:
+                prev_m = self._mouse_note
+                if self.use_pc_audio or self.midi_out is None:
+                    self.pc_synth.note_off(prev_m)
+                self.pressed_notes.pop(prev_m, None)
+                self._mouse_note = n
+                if n is not None:
+                    self._procesar_nota_pulsada(n)
+                    if self.use_pc_audio or self.midi_out is None:
+                        self.pc_synth.note_on(n, 85)
+                self.canvas.queue_draw()
+            return True
+
         hover = self._splitter_en_y(event.y)
         if hover != self._canvas_hover_split:
             self._canvas_hover_split = hover
@@ -2974,8 +3209,16 @@ class PianoPracticaApp(Gtk.Window):
             self._set_canvas_cursor('row-resize' if self._canvas_hover_split is not None else None)
             self.canvas.queue_draw()
             return True
+        if self._mouse_note is not None:
+            mn = self._mouse_note
+            self._mouse_note = None
+            if self.use_pc_audio or self.midi_out is None:
+                self.pc_synth.note_off(mn)
+            self.pressed_notes.pop(mn, None)
+            self.canvas.queue_draw()
+            return True
         for n in list(self.pressed_notes.keys()):
-            if self.use_pc_audio:
+            if self.use_pc_audio or self.midi_out is None:
                 self.pc_synth.note_off(n)
         self.pressed_notes.clear()
         self.canvas.queue_draw()
@@ -3015,6 +3258,38 @@ class PianoPracticaApp(Gtk.Window):
 
         if self.stack.get_visible_child_name() != 'piano':
             return False
+
+        if kv in (Gdk.KEY_k, Gdk.KEY_K) and not (event.state & Gdk.ModifierType.CONTROL_MASK):
+            if hasattr(self, 'btn_pc_mode'):
+                self.btn_pc_mode.set_active(not self.btn_pc_mode.get_active())
+            return True
+
+        if self.pc_keyboard_mode:
+            if kv == Gdk.KEY_Escape:
+                self.btn_pc_mode.set_active(False)
+                return True
+            if kv in (Gdk.KEY_bracketleft, Gdk.KEY_F2):
+                self.pc_octave_shift = max(-12, self.pc_octave_shift - 12)
+                self._show_toast(f'⌨ Octava QWERTY: C{3 + self.pc_octave_shift // 12}–E{5 + self.pc_octave_shift // 12}', (0.98, 0.78, 0.24))
+                self.canvas.queue_draw()
+                return True
+            if kv in (Gdk.KEY_bracketright, Gdk.KEY_F3):
+                self.pc_octave_shift = min(12, self.pc_octave_shift + 12)
+                self._show_toast(f'⌨ Octava QWERTY: C{3 + self.pc_octave_shift // 12}–E{5 + self.pc_octave_shift // 12}', (0.98, 0.78, 0.24))
+                self.canvas.queue_draw()
+                return True
+            kv_low = Gdk.keyval_to_lower(kv)
+            if kv_low in QWERTY_PIANO_MAP:
+                if kv_low not in self._qwerty_held:
+                    semi, _ = QWERTY_PIANO_MAP[kv_low]
+                    pitch = 48 + self.pc_octave_shift + semi
+                    if MIN_NOTE <= pitch <= MAX_NOTE:
+                        self._qwerty_held[kv_low] = pitch
+                        self._procesar_nota_pulsada(pitch)
+                        if self.use_pc_audio or self.midi_out is None:
+                            self.pc_synth.note_on(pitch, 88)
+                        self.canvas.queue_draw()
+                return True
 
         if kv == Gdk.KEY_space:
             self.on_toggle_play()
@@ -3072,6 +3347,35 @@ class PianoPracticaApp(Gtk.Window):
             self.on_loop_hardest_bars()
             return True
         return False
+
+    def on_key_release(self, widget, event):
+        kv_low = Gdk.keyval_to_lower(event.keyval)
+        pitch = self._qwerty_held.pop(kv_low, None)
+        if pitch is not None:
+            if self.use_pc_audio or self.midi_out is None:
+                self.pc_synth.note_off(pitch)
+            self.pressed_notes.pop(pitch, None)
+            self.canvas.queue_draw()
+            return True
+        return False
+
+    def on_pc_mode_toggled(self, btn):
+        self.pc_keyboard_mode = btn.get_active()
+        if not self.pc_keyboard_mode:
+            for p in list(self._qwerty_held.values()):
+                if self.use_pc_audio or self.midi_out is None:
+                    self.pc_synth.note_off(p)
+                self.pressed_notes.pop(p, None)
+            self._qwerty_held.clear()
+        else:
+            if self.midi_out is None and not self.use_pc_audio and hasattr(self, 'chk_pc_audio'):
+                self.chk_pc_audio.set_active(True)
+            self._show_toast('⌨ Modo Teclado PC activo (Z–M y Q–P · [ / ] octava · K salir)', (0.98, 0.78, 0.24))
+        if self.midi_in is not None:
+            btn.set_label('🎹 MIDI · QWERTY' if self.pc_keyboard_mode else '🎹 MIDI')
+        else:
+            btn.set_label('⌨ QWERTY ON' if self.pc_keyboard_mode else '💻 Modo PC')
+        self.canvas.queue_draw()
 
     def on_toggle_play(self, *_):
         self.playing = not self.playing
