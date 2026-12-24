@@ -15,6 +15,7 @@ import mido
 
 from midi_loader import CancionMIDI, cargar_midi, midi_to_name
 from pc_synth import PianoSynthPC
+from staff_renderer import draw_grand_staff
 
 BASE_DIR = Path(__file__).resolve().parent
 CANCIONES_DIR = BASE_DIR / 'canciones'
@@ -352,6 +353,9 @@ class PianoPracticaApp(Gtk.Window):
         self._syncing_loop_spins: bool = False
         self.theme_id: str = 'eclipse'
         self.show_concert_hud: bool = True
+        self.show_staff: bool = True
+        self.staff_style: str = 'parchment'  # 'parchment' | 'dark'
+        self.roll_opacity: float = 1.0       # 1.0 | 0.4 | 0.0
         self._bg_cache: Optional[cairo.ImageSurface] = None
         self._bg_cache_key: Tuple[str, int, int] = ('', 0, 0)
 
@@ -430,6 +434,13 @@ class PianoPracticaApp(Gtk.Window):
             hand_box.pack_start(rb, False, False, 0)
             self.hand_btns[hid] = rb
         topbar.pack_start(hand_box, False, False, 0)
+
+        self.btn_staff = Gtk.ToggleButton(label='🎼 Partitura')
+        self.btn_staff.set_name('seg_btn')
+        self.btn_staff.set_active(self.show_staff)
+        self.btn_staff.set_tooltip_text('Mostrar u ocultar partitura sincronizada (atajo: P)')
+        self.btn_staff.connect('toggled', self.on_staff_toggled)
+        topbar.pack_start(self.btn_staff, False, False, 2)
 
         # Popover único de Ajustes
         btn_opts = Gtk.MenuButton(label='⚙ Ajustes')
@@ -513,6 +524,46 @@ class PianoPracticaApp(Gtk.Window):
         self.chk_hud.set_active(self.show_concert_hud)
         self.chk_hud.connect('toggled', self.on_hud_toggled)
         pop_box.pack_start(self.chk_hud, False, False, 0)
+
+        # Estilo de Partitura (Pergamino / Oscura)
+        row_staff = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        row_staff.pack_start(Gtk.Label(label='Partitura:'), False, False, 0)
+        staff_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=2)
+        staff_box.set_name('seg_box')
+        self.staff_style_btns: Dict[str, Gtk.RadioButton] = {}
+        prev_st = None
+        for sid, slabel in (('parchment', 'Pergamino'), ('dark', 'Oscura')):
+            rb = Gtk.RadioButton.new_with_label_from_widget(prev_st, slabel)
+            rb.set_mode(False)
+            rb.set_name('seg_btn')
+            if prev_st is None:
+                prev_st = rb
+            if sid == self.staff_style:
+                rb.set_active(True)
+            rb.connect('toggled', self.on_staff_style_toggled, sid)
+            staff_box.pack_start(rb, False, False, 0)
+            self.staff_style_btns[sid] = rb
+        row_staff.pack_start(staff_box, False, False, 0)
+        pop_box.pack_start(row_staff, False, False, 0)
+
+        # Opacidad del Piano Roll (puente progresivo hacia lectura pura)
+        row_op = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        row_op.pack_start(Gtk.Label(label='Notas cayendo:'), False, False, 0)
+        op_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=2)
+        op_box.set_name('seg_box')
+        prev_op = None
+        for op_val, op_lbl in ((1.0, '100%'), (0.4, '40%'), (0.0, '0%')):
+            rb = Gtk.RadioButton.new_with_label_from_widget(prev_op, op_lbl)
+            rb.set_mode(False)
+            rb.set_name('seg_btn')
+            if prev_op is None:
+                prev_op = rb
+            if abs(op_val - self.roll_opacity) < 0.01:
+                rb.set_active(True)
+            rb.connect('toggled', self.on_roll_opacity_toggled, op_val)
+            op_box.pack_start(rb, False, False, 0)
+        row_op.pack_start(op_box, False, False, 0)
+        pop_box.pack_start(row_op, False, False, 0)
 
         row_midi = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         self.midi_lbl = Gtk.Label()
@@ -1219,6 +1270,24 @@ class PianoPracticaApp(Gtk.Window):
         self.show_concert_hud = chk.get_active()
         self.canvas.queue_draw()
 
+    def on_staff_toggled(self, btn):
+        self.show_staff = btn.get_active()
+        self._bg_cache = None
+        self._bg_cache_key = ('', 0, 0)
+        self.canvas.queue_draw()
+
+    def on_staff_style_toggled(self, btn, style_id: str):
+        if not btn.get_active():
+            return
+        self.staff_style = style_id
+        self.canvas.queue_draw()
+
+    def on_roll_opacity_toggled(self, btn, opacity: float):
+        if not btn.get_active():
+            return
+        self.roll_opacity = opacity
+        self.canvas.queue_draw()
+
     def _ensure_bg_cache(self, w: int, roll_h: int) -> cairo.ImageSurface:
         key = (self.theme_id, w, roll_h)
         if self._bg_cache is not None and self._bg_cache_key == key:
@@ -1439,8 +1508,14 @@ class PianoPracticaApp(Gtk.Window):
         w = widget.get_allocated_width()
         h = widget.get_allocated_height()
 
-        piano_h = max(140, int(h * 0.25))
-        roll_h = max(1, h - piano_h)
+        if self.show_staff and h >= 420:
+            staff_h = max(165, int(h * 0.34))
+            piano_h = max(112, int(h * 0.21))
+            roll_h = max(120, h - piano_h - staff_h)
+        else:
+            staff_h = 0
+            piano_h = max(140, int(h * 0.25))
+            roll_h = max(1, h - piano_h)
         theme = THEMES.get(self.theme_id, THEMES['eclipse'])
 
         bg_surf = self._ensure_bg_cache(w, roll_h)
@@ -1546,12 +1621,14 @@ class PianoPracticaApp(Gtk.Window):
                 )
                 already_hit = is_target and (n.pitch in self.step_satisfied_notes)
 
+                if self.roll_opacity <= 0.01:
+                    continue
                 r_c, g_c, b_c = theme['hit'] if already_hit else (theme['left'] if n.hand == 'left' else theme['right'])
-                alpha = 0.92 if activo else 0.16
+                alpha = (0.92 if activo else 0.16) * self.roll_opacity
 
                 if activo:
                     rounded_rect(cr, bx - 2.5, y_top - 2.5, bw + 5.0, bar_h + 5.0, 8.0)
-                    cr.set_source_rgba(r_c, g_c, b_c, 0.22)
+                    cr.set_source_rgba(r_c, g_c, b_c, 0.22 * self.roll_opacity)
                     cr.fill()
 
                 rounded_rect(cr, bx, y_top, bw, bar_h, 6.0)
@@ -1563,14 +1640,14 @@ class PianoPracticaApp(Gtk.Window):
                 cr.fill_preserve()
 
                 if is_target and not already_hit:
-                    cr.set_source_rgba(1.0, 0.96, 0.70, 1.0)
+                    cr.set_source_rgba(1.0, 0.96, 0.70, self.roll_opacity)
                     cr.set_line_width(2.4)
                 else:
-                    cr.set_source_rgba(min(1.0, r_c + 0.45), min(1.0, g_c + 0.45), min(1.0, b_c + 0.45), 0.95 if activo else 0.25)
+                    cr.set_source_rgba(min(1.0, r_c + 0.45), min(1.0, g_c + 0.45), min(1.0, b_c + 0.45), (0.95 if activo else 0.25) * self.roll_opacity)
                     cr.set_line_width(1.6)
                 cr.stroke()
 
-                if activo and bw >= 10 and bar_h >= 16:
+                if activo and self.roll_opacity >= 0.35 and bw >= 10 and bar_h >= 16:
                     label = midi_to_name(n.pitch, self.spanish_names)
                     if already_hit:
                         label = f'✓{label}'
@@ -1695,8 +1772,8 @@ class PianoPracticaApp(Gtk.Window):
 
         # Sombra proyectada por el fieltro carmesí sobre las teclas
         fshad = cairo.LinearGradient(0, key_top_y, 0, key_top_y + 9.0)
-        fshad.add_color_stop_rgba(0.0, 0.0, 0.0, 0.45)
-        fshad.add_color_stop_rgba(1.0, 0.0, 0.0, 0.00)
+        fshad.add_color_stop_rgba(0.0, 0.0, 0.0, 0.0, 0.45)
+        fshad.add_color_stop_rgba(1.0, 0.0, 0.0, 0.0, 0.00)
         cr.set_source(fshad)
         cr.rectangle(0, key_top_y, w, 9.0)
         cr.fill()
@@ -1753,6 +1830,27 @@ class PianoPracticaApp(Gtk.Window):
             cr.set_source_rgba(1.0, 1.0, 1.0, 0.92 if n in target_notes or pressed else 0.55)
             cr.move_to(kx + (kw - bext.width) / 2.0, key_top_y + kh_vis - 8 + (1.0 if pressed else 0.0))
             cr.show_text(btxt)
+
+        # Panel colapsable de Partitura sincronizada (Clave de Sol y Fa)
+        if staff_h > 0:
+            draw_grand_staff(
+                cr=cr,
+                x=0.0,
+                y=float(roll_h + piano_h),
+                w=float(w),
+                h=float(staff_h),
+                song=self.song,
+                visual_time=self.visual_time,
+                hand_filter=self.hand_filter,
+                target_notes=target_notes,
+                pressed_notes=self.pressed_notes,
+                theme=theme,
+                staff_style=self.staff_style,
+                loop_enabled=self.loop_enabled,
+                loop_start_bar=self.loop_start_bar,
+                loop_end_bar=self.loop_end_bar,
+                bars_per_system=4,
+            )
 
         # Banner de porcentaje final motivacional en Modo Normal
         if self.mode == 'normal' and self.show_score_banner:
@@ -2118,6 +2216,13 @@ class PianoPracticaApp(Gtk.Window):
             return True
         if kv in (Gdk.KEY_h, Gdk.KEY_H):
             self.chk_hud.set_active(not self.chk_hud.get_active())
+            return True
+        if kv in (Gdk.KEY_p, Gdk.KEY_P):
+            self.btn_staff.set_active(not self.btn_staff.get_active())
+            return True
+        if kv in (Gdk.KEY_g, Gdk.KEY_G):
+            nxt_st = 'dark' if self.staff_style == 'parchment' else 'parchment'
+            self.staff_style_btns[nxt_st].set_active(True)
             return True
         return False
 
