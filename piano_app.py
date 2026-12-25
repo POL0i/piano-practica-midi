@@ -99,6 +99,14 @@ def rounded_rect(cr: cairo.Context, x: float, y: float, w: float, h: float, r: f
 def metadata_cancion(nombre_archivo: str) -> Tuple[str, str, str]:
     """Devuelve (imagen, color_acento, descripcion) según la canción."""
     nl = nombre_archivo.lower()
+    if 'cuan_bello' in nl or 'cuan bello' in nl:
+        return 'cristiana.png', '#fbbf24', 'Alabanza de Marcos Witt en Re mayor (D); arpegios suaves y coro expresivo.'
+    if 'dios_de_pactos' in nl or 'dios de pactos' in nl:
+        return 'cristiana.png', '#fbbf24', 'Adoración en La mayor con modulación al puente; ideal para acordes sostenidos.'
+    if 'escucharte' in nl:
+        return 'cristiana.png', '#fbbf24', 'Balada cristiana en Sol mayor con coro modulado a La mayor.'
+    if 'hosanna' in nl:
+        return 'cristiana.png', '#fbbf24', 'Alabanza accesible en La menor con melodía clara y bajos en redondas/blancas.'
     if 'garden' in nl:
         return 'asgore_dw.png', '#a855f7', 'Melodía emotiva y amplia con acompañamientos armónicos suaves.'
     if 'petal' in nl:
@@ -850,6 +858,7 @@ class PianoPracticaApp(Gtk.Window):
         self._active_card_path = None
 
         secciones = [
+            ('✝ Música Cristiana', CANCIONES_DIR / 'cristiana'),
             ('✨ Nuevos MIDIs (Descargas de hoy)', CANCIONES_DIR / 'nuevos_deltarune'),
             ('📖 Capítulo 1 (Deltarune)', CANCIONES_DIR / 'capitulo_1'),
             ('🎹 Biblioteca Principal', CANCIONES_DIR),
@@ -866,7 +875,7 @@ class PianoPracticaApp(Gtk.Window):
             for p_cand in archivos_raw:
                 if query:
                     _, _, desc_c = metadata_cancion(p_cand.name)
-                    hay = f'{p_cand.stem.replace("_", " ")} {desc_c}'.lower()
+                    hay = f'{p_cand.stem.replace("_", " ")} {desc_c} {titulo_sec}'.lower()
                     if query not in hay:
                         continue
                 if self._lib_diff_filter != 'all':
