@@ -99,6 +99,18 @@ def rounded_rect(cr: cairo.Context, x: float, y: float, w: float, h: float, r: f
 def metadata_cancion(nombre_archivo: str) -> Tuple[str, str, str]:
     """Devuelve (imagen, color_acento, descripcion) según la canción."""
     nl = nombre_archivo.lower()
+    if 'abandoned' in nl:
+        return 'asgore.png', '#a855f7', 'Tema atmosférico y nostálgico de Undertale, ideal para control suave.'
+    if 'enemy approaching' in nl:
+        return 'undyne.gif', '#ef4444', 'Tema clásico de encuentro en Undertale con ritmo vivo y bajos marcados.'
+    if 'fallen down' in nl:
+        return 'asgore.png', '#ec4899', 'Melodía tierna y minimalista de Toriel en las Ruinas; perfecta para empezar.'
+    if 'ghost fight' in nl:
+        return 'sans.gif', '#a855f7', 'Tema swing alegre y juguetón de Napstablook con síncopas divertidas.'
+    if 'verses sans' in nl or 'song that might play' in nl:
+        return 'sans.gif', '#38bdf8', 'Tema enérgico estilo Sans; ideal para practicar velocidad en mano derecha.'
+    if 'strongerer' in nl or 'stronger monsters' in nl:
+        return 'undyne.gif', '#f97316', 'Variación intensa de combate en Undertale con acordes marcados.'
     if 'cuan_bello' in nl or 'cuan bello' in nl:
         return 'cristiana.png', '#fbbf24', 'Alabanza de Marcos Witt en Re mayor (D); arpegios suaves y coro expresivo.'
     if 'dios_de_pactos' in nl or 'dios de pactos' in nl:
@@ -858,6 +870,7 @@ class PianoPracticaApp(Gtk.Window):
         self._active_card_path = None
 
         secciones = [
+            ('💀 Undertale', CANCIONES_DIR / 'undertale'),
             ('✝ Música Cristiana', CANCIONES_DIR / 'cristiana'),
             ('✨ Nuevos MIDIs (Descargas de hoy)', CANCIONES_DIR / 'nuevos_deltarune'),
             ('📖 Capítulo 1 (Deltarune)', CANCIONES_DIR / 'capitulo_1'),
