@@ -4,6 +4,7 @@
 from bisect import bisect_left, bisect_right
 import math
 import random
+import re
 import threading
 from dataclasses import dataclass
 from pathlib import Path
@@ -96,29 +97,83 @@ def rounded_rect(cr: cairo.Context, x: float, y: float, w: float, h: float, r: f
     cr.close_path()
 
 
-def metadata_cancion(nombre_archivo: str) -> Tuple[str, str, str]:
-    """Devuelve (imagen, color_acento, descripcion) según la canción."""
+def _uty_track_num(nombre_archivo: str) -> Optional[int]:
+    m = re.match(r'^(\d{3})\s', nombre_archivo)
+    return int(m.group(1)) if m else None
+
+
+def _uty_zone_info(track_num: int) -> Tuple[str, str, str, str]:
+    """Devuelve (zone_id, titulo_zona, portada, color_acento) para Undertale Yellow."""
+    if track_num <= 7:
+        return 'uty_intro', 'Intro y Ruinas (Yellow)', 'uty_yellow.png', '#facc15'
+    if track_num <= 16:
+        return 'uty_dark_ruins', 'Dark Ruins · Dalv', 'uty_ruins.png', '#a855f7'
+    if track_num <= 33:
+        return 'uty_snowdin', 'Snowdin · Martlet', 'uty_snowdin.png', '#38bdf8'
+    if track_num <= 49:
+        return 'uty_dunes', 'The Dunes · Oasis y Minas', 'uty_dunes.png', '#f97316'
+    if track_num <= 68:
+        return 'uty_wildeast', 'The Wild East · Starlo', 'uty_dunes.png', '#fb923c'
+    if track_num <= 80:
+        return 'uty_ketsukane', 'Mansión Ketsukane · Ceroba y Kanako', 'uty_ceroba.png', '#f472b6'
+    if track_num <= 96:
+        return 'uty_steamworks', 'Steamworks · Axis', 'uty_steamworks.png', '#2dd4bf'
+    if track_num <= 113:
+        return 'uty_flowey', 'New Home · Flowey y Especímenes', 'uty_boss.png', '#fb7185'
+    if track_num <= 124:
+        return 'uty_pacifist', 'Final Pacifista · Ceroba y Créditos', 'uty_ceroba.png', '#fbbf24'
+    return 'uty_genocide', 'Ruta Genocida · Zenith y Epílogo', 'uty_boss.png', '#ef4444'
+
+
+def metadata_cancion(nombre_archivo: str, carpeta_id: str = '') -> Tuple[str, str, str]:
+    """Devuelve (imagen, color_acento, descripcion) según la canción y categoría."""
     nl = nombre_archivo.lower()
-    if 'abandoned' in nl:
-        return 'asgore.png', '#a855f7', 'Tema atmosférico y nostálgico de Undertale, ideal para control suave.'
-    if 'enemy approaching' in nl:
-        return 'undyne.gif', '#ef4444', 'Tema clásico de encuentro en Undertale con ritmo vivo y bajos marcados.'
-    if 'fallen down' in nl:
-        return 'asgore.png', '#ec4899', 'Melodía tierna y minimalista de Toriel en las Ruinas; perfecta para empezar.'
-    if 'ghost fight' in nl:
-        return 'sans.gif', '#a855f7', 'Tema swing alegre y juguetón de Napstablook con síncopas divertidas.'
-    if 'verses sans' in nl or 'song that might play' in nl:
-        return 'sans.gif', '#38bdf8', 'Tema enérgico estilo Sans; ideal para practicar velocidad en mano derecha.'
-    if 'strongerer' in nl or 'stronger monsters' in nl:
-        return 'undyne.gif', '#f97316', 'Variación intensa de combate en Undertale con acordes marcados.'
-    if 'cuan_bello' in nl or 'cuan bello' in nl:
-        return 'cristiana.png', '#fbbf24', 'Alabanza de Marcos Witt en Re mayor (D); arpegios suaves y coro expresivo.'
-    if 'dios_de_pactos' in nl or 'dios de pactos' in nl:
-        return 'cristiana.png', '#fbbf24', 'Adoración en La mayor con modulación al puente; ideal para acordes sostenidos.'
-    if 'escucharte' in nl:
-        return 'cristiana.png', '#fbbf24', 'Balada cristiana en Sol mayor con coro modulado a La mayor.'
-    if 'hosanna' in nl:
-        return 'cristiana.png', '#fbbf24', 'Alabanza accesible en La menor con melodía clara y bajos en redondas/blancas.'
+
+    if carpeta_id == 'undertale_yellow' or _uty_track_num(nombre_archivo) is not None:
+        tnum = _uty_track_num(nombre_archivo) or 1
+        _, ztitle, zimg, zcol = _uty_zone_info(tnum)
+        return zimg, zcol, f'Undertale Yellow · #{tnum:03d} · {ztitle}.'
+
+    if carpeta_id == 'cristiana':
+        if 'cuan_bello' in nl or 'cuan bello' in nl:
+            return 'cristiana.png', '#fbbf24', 'Alabanza de Marcos Witt en Re mayor (D); arpegios suaves y coro expresivo.'
+        if 'dios_de_pactos' in nl or 'dios de pactos' in nl:
+            return 'cristiana.png', '#fbbf24', 'Adoración en La mayor con modulación al puente; ideal para acordes sostenidos.'
+        if 'escucharte' in nl:
+            return 'cristiana.png', '#fbbf24', 'Balada cristiana en Sol mayor con coro modulado a La mayor.'
+        if 'hosanna' in nl:
+            return 'cristiana.png', '#fbbf24', 'Alabanza accesible en La menor con melodía clara y bajos en redondas/blancas.'
+        return 'cristiana.png', '#fbbf24', 'Canción cristiana arreglada para piano.'
+
+    if carpeta_id == 'undertale':
+        if 'abandoned' in nl:
+            return 'undertale_classic.png', '#a855f7', 'Tema atmosférico y nostálgico de Undertale, ideal para control suave.'
+        if 'enemy approaching' in nl:
+            return 'undyne.gif', '#ef4444', 'Tema clásico de encuentro en Undertale con ritmo vivo y bajos marcados.'
+        if 'fallen down' in nl:
+            return 'undertale_classic.png', '#ec4899', 'Melodía tierna y minimalista de Toriel en las Ruinas; perfecta para empezar.'
+        if 'ghost fight' in nl:
+            return 'sans.gif', '#a855f7', 'Tema swing alegre y juguetón de Napstablook con síncopas divertidas.'
+        if 'verses sans' in nl or 'song that might play' in nl:
+            return 'sans.gif', '#38bdf8', 'Tema enérgico estilo Sans; ideal para practicar velocidad en mano derecha.'
+        if 'strongerer' in nl or 'stronger monsters' in nl:
+            return 'undyne.gif', '#f97316', 'Variación intensa de combate en Undertale con acordes marcados.'
+        if 'home' in nl:
+            return 'undertale_classic.png', '#fbbf24', 'Tema cálido de Hogar en las Ruinas; arpegios suaves y relajantes.'
+        return 'undertale_classic.png', '#ef4444', 'Tema clásico de Undertale para piano.'
+
+    if 'bigshot' in nl:
+        return 'Spamton_NEO_battle_idle.gif', '#ec4899', 'Arreglo completo frenético con múltiples pistas y cambios rápidos.'
+    if 'spear' in nl:
+        return 'undyne.gif', '#3b82f6', 'Tema de batalla veloz y enérgico; recomendado usar Mano Derecha/Izq.'
+    if 'raining' in nl:
+        return 'sans.gif', '#38bdf8', 'Jazz relajado estilo lo-fi; perfecto para practicar control de tempo.'
+    if 'cyber' in nl:
+        return 'deltarune_plus.png', '#06b6d4', 'Arreglo electrónico vibrante de Cyber Field con varias capas.'
+    if 'walking' in nl:
+        return 'sans.gif', '#38bdf8', 'Melodía serena con mano izquierda estable y frases claras.'
+    if 'that day' in nl:
+        return 'sans.gif', '#60a5fa', 'Tema nostálgico con cambios suaves entre mano izquierda y derecha.'
     if 'garden' in nl:
         return 'asgore_dw.png', '#a855f7', 'Melodía emotiva y amplia con acompañamientos armónicos suaves.'
     if 'petal' in nl:
@@ -133,31 +188,23 @@ def metadata_cancion(nombre_archivo: str) -> Tuple[str, str, str]:
         return 'asgore.png', '#f59e0b', 'Tema corto y cálido, excelente para calentar antes de piezas largas.'
     if 'shop' in nl or 'hip_shop' in nl:
         return 'asgore.png', '#f59e0b', 'Ritmo juguetón y alegre de tienda con bajos alternados.'
-    if 'raining' in nl:
-        return 'sans.gif', '#38bdf8', 'Jazz relajado estilo lo-fi; perfecto para practicar control de tempo.'
-    if 'walking' in nl:
-        return 'sans.gif', '#38bdf8', 'Melodía serena con mano izquierda estable y frases claras.'
-    if 'that day' in nl:
-        return 'sans.gif', '#60a5fa', 'Tema nostálgico con cambios suaves entre mano izquierda y derecha.'
-    if 'spear' in nl:
-        return 'undyne.gif', '#3b82f6', 'Tema de batalla veloz y enérgico; recomendado usar Mano Derecha/Izq.'
-    if 'bigshot' in nl:
-        return 'Spamton_NEO_battle_idle.gif', '#ec4899', 'Arreglo completo frenético con múltiples pistas y cambios rápidos.'
     if 'violet' in nl:
-        return 'kris.png', '#8b5cf6', 'Tema táctico rítmico con patrones repetitivos para mano izquierda.'
+        return 'deltarune_plus.png', '#8b5cf6', 'Tema táctico rítmico con patrones repetitivos para mano izquierda.'
     if 'running' in nl:
-        return 'kris.png', '#06b6d4', 'Melodía dinámica y constante con movimiento ágil en ambas manos.'
-    if 'cyber' in nl:
-        return 'kris.png', '#06b6d4', 'Arreglo electrónico vibrante de Cyber Field con varias capas.'
+        return 'deltarune_plus.png', '#06b6d4', 'Melodía dinámica y constante con movimiento ágil en ambas manos.'
     if any(k in nl for k in ('world revolving', 'circus')):
         return 'Spamton_NEO_battle_idle.gif', '#a855f7', 'Tema caótico de Jevil en compás rápido; un reto divertido.'
-    if any(k in nl for k in ('field of hopes', 'scarlet forest', 'before the story', 'legend', 'town', 'home', 'school', 'quiet autumn', 'empty town')):
-        return 'kris.png', '#38bdf8', 'Tema clásico de Deltarune Capítulo 1, ideal para practicar melodía y bajos.'
     if any(k in nl for k in ('lancer', 'susie', 'rude buster', 'chaos king', 'chase', 'rouxls', 'checker')):
         return 'undyne.gif', '#ef4444', 'Tema de combate/personaje del Capítulo 1 con ritmo marcado.'
     if any(k in nl for k in ('don\'t forget', 'friendship', 'april', 'hip shop', 'lantern')):
         return 'asgore.png', '#f59e0b', 'Pieza melódica corta o moderada del Capítulo 1, muy disfrutable al piano.'
-    return 'kris.png', '#38bdf8', 'Archivo MIDI listo para practicar en 61 teclas.'
+    if carpeta_id == 'completas':
+        return 'completas_gold.png', '#fbbf24', 'Arreglo completo para piano en 61 teclas.'
+    if carpeta_id == 'nuevos_deltarune':
+        return 'deltarune_plus.png', '#ec4899', 'Tema de Deltarune (Cap. 2–5) listo para practicar.'
+    if carpeta_id == 'capitulo_1':
+        return 'deltarune_ch1.png', '#38bdf8', 'Tema clásico de Deltarune Capítulo 1, ideal para melodía y bajos.'
+    return 'deltarune_ch1.png', '#38bdf8', 'Archivo MIDI listo para practicar en 61 teclas.'
 
 
 @dataclass
@@ -341,6 +388,53 @@ scale slider {
     color: #38bdf8;
     font-size: 15px;
     font-weight: 700;
+}
+#cat_pill {
+    background-color: #0f172a;
+    color: #cbd5e1;
+    border: 1px solid #1e293b;
+    border-radius: 999px;
+    padding: 4px 12px;
+    font-size: 12px;
+    font-weight: 600;
+}
+#cat_pill:hover {
+    background-color: #162238;
+    border-color: #38bdf8;
+    color: #f8fafc;
+}
+#cat_pill:checked {
+    background-color: #152b47;
+    border-color: #38bdf8;
+    color: #38bdf8;
+}
+#sec_toggle_btn {
+    background-color: #0b1220;
+    color: #e2e8f0;
+    border: 1px solid #1e293b;
+    border-radius: 9px;
+    padding: 7px 12px;
+}
+#sec_toggle_btn:hover {
+    background-color: #132036;
+    border-color: #38bdf8;
+}
+#fav_btn {
+    background-color: #111827;
+    color: #94a3b8;
+    border: 1px solid #334155;
+    border-radius: 8px;
+    padding: 5px 10px;
+    font-size: 14px;
+}
+#fav_btn:hover {
+    border-color: #fbbf24;
+    color: #fde68a;
+}
+#fav_btn.is-fav {
+    background-color: #29200e;
+    border-color: #fbbf24;
+    color: #fbbf24;
 }
 #song_card {
     background-color: #0f172a;
@@ -548,6 +642,12 @@ class PianoPracticaApp(Gtk.Window):
         self.session_bar_errors: Dict[int, int] = {}
         self._library_dirty: bool = False
         self._lib_diff_filter: str = 'all'
+        self._lib_category: str = str(self.settings.get('lib_category', 'all'))
+        self._lib_sort: str = str(self.settings.get('lib_sort', 'default'))
+        raw_favs = self.settings.get('favorite_songs', [])
+        self._favorites: Set[str] = set(raw_favs) if isinstance(raw_favs, list) else set()
+        self._lib_expanded: Set[str] = {'undertale', 'cristiana', 'nuevos_deltarune', 'completas'}
+        self._cat_btns: Dict[str, Gtk.RadioButton] = {}
         self.ghost_hand: bool = bool(self.settings.get('ghost_hand', True))
         self.auto_ramp: bool = bool(self.settings.get('auto_ramp', False))
         self.metronome_enabled: bool = bool(self.settings.get('metronome_enabled', False))
@@ -757,20 +857,32 @@ class PianoPracticaApp(Gtk.Window):
         self.lib_paned.connect('notify::position', self._on_lib_paned_pos_changed)
 
         lib_left = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
-        filter_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        filter_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         filter_bar.set_margin_top(12)
-        filter_bar.set_margin_bottom(6)
+        filter_bar.set_margin_bottom(4)
         filter_bar.set_margin_start(20)
         filter_bar.set_margin_end(16)
         self.lib_search = Gtk.SearchEntry()
-        self.lib_search.set_placeholder_text('🔍 Buscar canción por título o tema... (atajo: /)')
+        self.lib_search.set_placeholder_text('🔍 Buscar por título, zona o juego... (atajo: /)')
         self.lib_search.connect('search-changed', lambda *_: self._poblar_biblioteca())
         filter_bar.pack_start(self.lib_search, True, True, 0)
+
+        self.cmb_lib_sort = Gtk.ComboBoxText()
+        for sid, slbl in (
+            ('default', 'Orden: # / A–Z'),
+            ('duration', 'Orden: Duración'),
+            ('difficulty', 'Orden: Dificultad'),
+            ('record', 'Orden: Récord'),
+        ):
+            self.cmb_lib_sort.append(sid, slbl)
+        self.cmb_lib_sort.set_active_id(self._lib_sort)
+        self.cmb_lib_sort.connect('changed', self._on_lib_sort_changed)
+        filter_bar.pack_start(self.cmb_lib_sort, False, False, 0)
 
         diff_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=2)
         diff_box.set_name('seg_box')
         prev_d = None
-        for did, dlabel in (('all', 'Todas'), ('Fácil', 'Fácil'), ('Media', 'Media'), ('Difícil', 'Difícil')):
+        for did, dlabel in (('all', 'Todas'), ('Fácil', 'Fácil'), ('Media', 'Media'), ('Alta', 'Alta'), ('Experto', 'Experto')):
             rb = Gtk.RadioButton.new_with_label_from_widget(prev_d, dlabel)
             rb.set_mode(False)
             rb.set_name('seg_btn')
@@ -782,10 +894,34 @@ class PianoPracticaApp(Gtk.Window):
         filter_bar.pack_end(diff_box, False, False, 0)
         lib_left.pack_start(filter_bar, False, False, 0)
 
+        # Barra horizontal de categorías (chips con contador en vivo)
+        cat_scroll = Gtk.ScrolledWindow()
+        cat_scroll.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.NEVER)
+        self.cat_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        self.cat_bar.set_margin_top(4)
+        self.cat_bar.set_margin_bottom(6)
+        self.cat_bar.set_margin_start(20)
+        self.cat_bar.set_margin_end(16)
+        prev_cat = None
+        self._cat_btns = {}
+        for cid, clbl in self._categorias_biblioteca():
+            rb = Gtk.RadioButton.new_with_label_from_widget(prev_cat, clbl)
+            rb.set_mode(False)
+            rb.set_name('cat_pill')
+            if prev_cat is None:
+                prev_cat = rb
+            if cid == self._lib_category:
+                rb.set_active(True)
+            rb.connect('toggled', self._on_lib_cat_toggled, cid)
+            self.cat_bar.pack_start(rb, False, False, 0)
+            self._cat_btns[cid] = rb
+        cat_scroll.add(self.cat_bar)
+        lib_left.pack_start(cat_scroll, False, False, 0)
+
         lib_scroll = Gtk.ScrolledWindow()
         lib_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
-        self.lib_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=16)
-        self.lib_box.set_margin_top(12)
+        self.lib_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        self.lib_box.set_margin_top(8)
         self.lib_box.set_margin_bottom(24)
         self.lib_box.set_margin_start(20)
         self.lib_box.set_margin_end(16)
@@ -832,9 +968,16 @@ class PianoPracticaApp(Gtk.Window):
         btn_prev_play.connect('clicked', self._cargar_desde_preview)
         prev_actions.pack_start(btn_prev_play, True, True, 0)
 
-        btn_prev_demo = Gtk.Button(label='🔊 Escuchar Demo')
+        btn_prev_demo = Gtk.Button(label='🔊 Demo')
+        btn_prev_demo.set_tooltip_text('Cargar y escuchar en Modo Demo')
         btn_prev_demo.connect('clicked', self._escuchar_desde_preview)
-        prev_actions.pack_start(btn_prev_demo, True, True, 0)
+        prev_actions.pack_start(btn_prev_demo, False, False, 0)
+
+        self.btn_prev_fav = Gtk.Button(label='☆')
+        self.btn_prev_fav.set_name('fav_btn')
+        self.btn_prev_fav.set_tooltip_text('Agregar o quitar de Favoritas')
+        self.btn_prev_fav.connect('clicked', self._toggle_preview_favorite)
+        prev_actions.pack_start(self.btn_prev_fav, False, False, 0)
         preview_box.pack_end(prev_actions, False, False, 0)
 
         self.lib_paned.pack2(preview_box, False, False)
@@ -863,75 +1006,233 @@ class PianoPracticaApp(Gtk.Window):
             self._song_meta_cache[path] = cargar_midi(path)
         return self._song_meta_cache[path]
 
+    def _definicion_secciones(self) -> List[Tuple[str, str, Path, str]]:
+        """Devuelve [(cat_id, titulo, carpeta, color_acento), ...]."""
+        return [
+            ('undertale_yellow', '🌻 Undertale Yellow', CANCIONES_DIR / 'undertale_yellow', '#facc15'),
+            ('undertale', '💀 Undertale', CANCIONES_DIR / 'undertale', '#ef4444'),
+            ('capitulo_1', '📖 Deltarune · Capítulo 1', CANCIONES_DIR / 'capitulo_1', '#38bdf8'),
+            ('nuevos_deltarune', '✨ Deltarune · Cap. 2–5 / Nuevos', CANCIONES_DIR / 'nuevos_deltarune', '#ec4899'),
+            ('completas', '★ Arreglos Completos', CANCIONES_DIR / 'completas', '#fbbf24'),
+            ('cristiana', '✝ Música Cristiana', CANCIONES_DIR / 'cristiana', '#fbbf24'),
+        ]
+
+    def _categorias_biblioteca(self) -> List[Tuple[str, str]]:
+        cats = [('all', '🌐 Todas'), ('fav', '⭐ Favoritas')]
+        for cid, titulo, carpeta, _ in self._definicion_secciones():
+            if carpeta.is_dir():
+                cats.append((cid, titulo))
+        return cats
+
+    def _actualizar_etiquetas_categorias(self):
+        if not self._cat_btns:
+            return
+        total = 0
+        counts: Dict[str, int] = {}
+        all_names: Set[str] = set()
+        for cid, _, carpeta, _ in self._definicion_secciones():
+            cnt = 0
+            if carpeta.is_dir():
+                for p in carpeta.glob('*.mid'):
+                    cnt += 1
+                    all_names.add(p.name)
+            counts[cid] = cnt
+            total += cnt
+        counts['all'] = total
+        counts['fav'] = sum(1 for fn in self._favorites if fn in all_names)
+        labels = {
+            'all': '🌐 Todas',
+            'fav': '⭐ Favoritas',
+            'undertale_yellow': '🌻 UTY',
+            'undertale': '💀 Undertale',
+            'capitulo_1': '📖 Deltarune Ch.1',
+            'nuevos_deltarune': '✨ Deltarune +',
+            'completas': '★ Completas',
+            'cristiana': '✝ Cristiana',
+        }
+        for cid, btn in self._cat_btns.items():
+            base = labels.get(cid, cid)
+            btn.set_label(f'{base} ({counts.get(cid, 0)})')
+
+    def _carpeta_id_de_path(self, path: Path) -> str:
+        parent_name = path.parent.name
+        if parent_name in ('undertale_yellow', 'undertale', 'capitulo_1', 'nuevos_deltarune', 'completas', 'cristiana'):
+            return parent_name
+        return ''
+
+    def _ordenar_archivos(self, archivos: List[Path]) -> List[Path]:
+        diff_rank = {'Fácil': 0, 'Media': 1, 'Alta': 2, 'Experto': 3}
+        if self._lib_sort == 'duration':
+            return sorted(archivos, key=lambda p: (self._obtener_midi_cacheado(str(p)).duration, p.name.lower()))
+        if self._lib_sort == 'difficulty':
+            return sorted(
+                archivos,
+                key=lambda p: (diff_rank.get(self._obtener_midi_cacheado(str(p)).difficulty, 9), p.name.lower()),
+            )
+        if self._lib_sort == 'record':
+            return sorted(
+                archivos,
+                key=lambda p: (-float((self.progress.obtener_mejor(p.name) or {}).get('best_pct', -1.0)), p.name.lower()),
+            )
+        return sorted(archivos, key=lambda p: p.name.lower())
+
+    def _agregar_bloque_colapsable(
+        self,
+        group_key: str,
+        titulo: str,
+        accent: str,
+        archivos: List[Path],
+        carpeta_id: str,
+        expanded: bool,
+        parse_cards: bool = True,
+    ):
+        arrow = '▾' if expanded else '▸'
+        btn_hdr = Gtk.Button()
+        btn_hdr.set_name('sec_toggle_btn')
+        btn_hdr.connect('clicked', self._on_toggle_section, group_key)
+        hdr_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        lbl_h = Gtk.Label(xalign=0)
+        lbl_h.set_markup(
+            f'<span foreground="{accent}" size="11800" weight="bold">{arrow}  {GLib.markup_escape_text(titulo)}</span>'
+        )
+        hdr_row.pack_start(lbl_h, True, True, 0)
+        lbl_cnt = Gtk.Label(xalign=1)
+        lbl_cnt.set_markup(f'<span foreground="#94a3b8" size="9600" weight="bold">{len(archivos)} temas</span>')
+        hdr_row.pack_end(lbl_cnt, False, False, 0)
+        btn_hdr.add(hdr_row)
+        self.lib_box.pack_start(btn_hdr, False, False, 0)
+
+        if not expanded:
+            return
+
+        flow = Gtk.FlowBox()
+        flow.set_valign(Gtk.Align.START)
+        flow.set_max_children_per_line(3)
+        flow.set_min_children_per_line(1)
+        flow.set_selection_mode(Gtk.SelectionMode.NONE)
+        flow.set_column_spacing(10)
+        flow.set_row_spacing(10)
+
+        for p in archivos:
+            btn = self._crear_tarjeta_cancion(p, carpeta_id=carpeta_id, parse_meta=parse_cards)
+            rp = str(p)
+            self._card_buttons[rp] = btn
+            if btn.get_name() == 'song_card_active':
+                self._active_card_path = rp
+            flow.add(btn)
+
+        self.lib_box.pack_start(flow, False, False, 0)
+
     def _poblar_biblioteca(self):
         for child in self.lib_box.get_children():
             self.lib_box.remove(child)
         self._card_buttons.clear()
         self._active_card_path = None
-
-        secciones = [
-            ('💀 Undertale', CANCIONES_DIR / 'undertale'),
-            ('✝ Música Cristiana', CANCIONES_DIR / 'cristiana'),
-            ('✨ Nuevos MIDIs (Descargas de hoy)', CANCIONES_DIR / 'nuevos_deltarune'),
-            ('📖 Capítulo 1 (Deltarune)', CANCIONES_DIR / 'capitulo_1'),
-            ('🎹 Biblioteca Principal', CANCIONES_DIR),
-            ('★ Arreglos Completos (VGMusic)', CANCIONES_DIR / 'completas'),
-        ]
+        self._actualizar_etiquetas_categorias()
 
         query = self.lib_search.get_text().strip().lower() if hasattr(self, 'lib_search') else ''
+        filtering = bool(query) or (self._lib_diff_filter != 'all')
         total_mostradas = 0
-        for titulo_sec, carpeta in secciones:
-            if not carpeta.is_dir():
-                continue
-            archivos_raw = sorted(carpeta.glob('*.mid'))
-            archivos = []
-            for p_cand in archivos_raw:
-                if query:
-                    _, _, desc_c = metadata_cancion(p_cand.name)
-                    hay = f'{p_cand.stem.replace("_", " ")} {desc_c} {titulo_sec}'.lower()
-                    if query not in hay:
+
+        # Recolectar archivos por categoría
+        secciones = self._definicion_secciones()
+        if self._lib_category == 'fav':
+            fav_items: List[Tuple[Path, str]] = []
+            for cid, _, carpeta, _ in secciones:
+                if not carpeta.is_dir():
+                    continue
+                for p_cand in sorted(carpeta.glob('*.mid')):
+                    if p_cand.name not in self._favorites:
                         continue
-                if self._lib_diff_filter != 'all':
-                    m_obj = self._obtener_midi_cacheado(str(p_cand))
-                    if m_obj.difficulty != self._lib_diff_filter:
+                    if query:
+                        _, _, desc_c = metadata_cancion(p_cand.name, cid)
+                        if query not in f'{p_cand.stem.replace("_", " ")} {desc_c}'.lower():
+                            continue
+                    if self._lib_diff_filter != 'all' and self._obtener_midi_cacheado(str(p_cand)).difficulty != self._lib_diff_filter:
                         continue
-                archivos.append(p_cand)
-            if not archivos:
-                continue
-            total_mostradas += len(archivos)
+                    fav_items.append((p_cand, cid))
+            total_mostradas = len(fav_items)
+            if fav_items:
+                ordered_paths = self._ordenar_archivos([x[0] for x in fav_items])
+                cid_map = {x[0]: x[1] for x in fav_items}
+                self._agregar_bloque_colapsable(
+                    '__fav__', '⭐ Favoritas', '#fbbf24', ordered_paths, '', expanded=True
+                )
+        else:
+            for cid, titulo_sec, carpeta, sec_accent in secciones:
+                if self._lib_category != 'all' and cid != self._lib_category:
+                    continue
+                if not carpeta.is_dir():
+                    continue
+                archivos_raw = sorted(carpeta.glob('*.mid'))
+                archivos: List[Path] = []
+                for p_cand in archivos_raw:
+                    if query:
+                        _, _, desc_c = metadata_cancion(p_cand.name, cid)
+                        hay = f'{p_cand.stem.replace("_", " ")} {desc_c} {titulo_sec}'.lower()
+                        if query not in hay:
+                            continue
+                    if self._lib_diff_filter != 'all':
+                        if self._obtener_midi_cacheado(str(p_cand)).difficulty != self._lib_diff_filter:
+                            continue
+                    archivos.append(p_cand)
+                if not archivos:
+                    continue
+                total_mostradas += len(archivos)
 
-            lbl_sec = Gtk.Label(xalign=0)
-            lbl_sec.set_name('section_title')
-            lbl_sec.set_markup(f'<span size="13500" weight="bold">{GLib.markup_escape_text(titulo_sec)}</span>')
-            self.lib_box.pack_start(lbl_sec, False, False, 0)
-
-            flow = Gtk.FlowBox()
-            flow.set_valign(Gtk.Align.START)
-            flow.set_max_children_per_line(3)
-            flow.set_min_children_per_line(1)
-            flow.set_selection_mode(Gtk.SelectionMode.NONE)
-            flow.set_column_spacing(10)
-            flow.set_row_spacing(10)
-
-            for p in archivos:
-                btn = self._crear_tarjeta_cancion(p)
-                rp = str(p)
-                self._card_buttons[rp] = btn
-                if btn.get_name() == 'song_card_active':
-                    self._active_card_path = rp
-                flow.add(btn)
-
-            self.lib_box.pack_start(flow, False, False, 0)
+                # Sub-zonas inteligentes para Undertale Yellow (135 temas -> bloques cómodos de 11–20)
+                if cid == 'undertale_yellow' and self._lib_sort == 'default' and (self._lib_category == 'undertale_yellow' or filtering):
+                    zonas: Dict[str, Tuple[str, str, List[Path]]] = {}
+                    for p in archivos:
+                        tnum = _uty_track_num(p.name) or 1
+                        zid, ztitle, _, zcol = _uty_zone_info(tnum)
+                        if zid not in zonas:
+                            zonas[zid] = (ztitle, zcol, [])
+                        zonas[zid][2].append(p)
+                    for zid, (ztitle, zcol, zfiles) in zonas.items():
+                        exp = filtering or (zid in self._lib_expanded) or (len(zonas) <= 2)
+                        self._agregar_bloque_colapsable(zid, f'🌻 {ztitle}', zcol, zfiles, cid, expanded=exp)
+                else:
+                    if self._lib_sort != 'default' and not filtering and self._lib_category == 'all' and cid == 'undertale_yellow':
+                        exp = cid in self._lib_expanded
+                    else:
+                        exp = filtering or (self._lib_category == cid) or (cid in self._lib_expanded)
+                    ord_files = self._ordenar_archivos(archivos) if (exp or self._lib_sort != 'default') else archivos
+                    self._agregar_bloque_colapsable(cid, titulo_sec, sec_accent, ord_files, cid, expanded=exp)
 
         if total_mostradas == 0:
+            msg = 'Aún no tienes canciones en Favoritas. Pulsa ☆ en la vista previa.' if self._lib_category == 'fav' and not filtering else 'Sin canciones que coincidan con el filtro actual.'
             lbl_empty = Gtk.Label(xalign=0.5)
             lbl_empty.set_margin_top(36)
-            lbl_empty.set_markup(
-                '<span foreground="#94a3b8" size="12000">Sin canciones que coincidan con el filtro actual.</span>'
-            )
+            lbl_empty.set_markup(f'<span foreground="#94a3b8" size="12000">{GLib.markup_escape_text(msg)}</span>')
             self.lib_box.pack_start(lbl_empty, False, False, 0)
 
         self.lib_box.show_all()
+
+    def _on_toggle_section(self, _btn, group_key: str):
+        if group_key in self._lib_expanded:
+            self._lib_expanded.discard(group_key)
+        else:
+            self._lib_expanded.add(group_key)
+        self._poblar_biblioteca()
+
+    def _on_lib_cat_toggled(self, btn, cat_id: str):
+        if not btn.get_active():
+            return
+        self._lib_category = cat_id
+        if cat_id == 'undertale_yellow':
+            self._lib_expanded.add('uty_intro')
+            self._lib_expanded.add('uty_dark_ruins')
+        self.settings.update(lib_category=cat_id)
+        self._poblar_biblioteca()
+
+    def _on_lib_sort_changed(self, combo):
+        sid = combo.get_active_id() or 'default'
+        if sid == self._lib_sort:
+            return
+        self._lib_sort = sid
+        self.settings.update(lib_sort=sid)
+        self._poblar_biblioteca()
 
     def _on_lib_diff_toggled(self, btn, diff_id: str):
         if not btn.get_active():
@@ -939,11 +1240,38 @@ class PianoPracticaApp(Gtk.Window):
         self._lib_diff_filter = diff_id
         self._poblar_biblioteca()
 
+    def _toggle_preview_favorite(self, _btn=None):
+        if not self.preview_song_path:
+            return
+        fname = Path(self.preview_song_path).name
+        if fname in self._favorites:
+            self._favorites.discard(fname)
+            self._show_toast('☆ Quitada de Favoritas', (0.75, 0.82, 0.92))
+        else:
+            self._favorites.add(fname)
+            self._show_toast('⭐ Agregada a Favoritas', (0.98, 0.80, 0.24))
+        self.settings.update(favorite_songs=sorted(self._favorites))
+        self._sync_fav_btn()
+        self._poblar_biblioteca()
+
+    def _sync_fav_btn(self):
+        if not hasattr(self, 'btn_prev_fav'):
+            return
+        fname = Path(self.preview_song_path).name if self.preview_song_path else ''
+        is_fav = fname in self._favorites
+        ctx = self.btn_prev_fav.get_style_context()
+        if is_fav:
+            self.btn_prev_fav.set_label('★')
+            ctx.add_class('is-fav')
+        else:
+            self.btn_prev_fav.set_label('☆')
+            ctx.remove_class('is-fav')
+
     def _toggle_shortcuts_overlay(self):
         self.show_shortcuts_overlay = not self.show_shortcuts_overlay
         self.canvas.queue_draw()
 
-    def _crear_tarjeta_cancion(self, path: Path) -> Gtk.Button:
+    def _crear_tarjeta_cancion(self, path: Path, carpeta_id: str = '', parse_meta: bool = True) -> Gtk.Button:
         btn = Gtk.Button()
         es_sel = (self.preview_song_path == str(path)) or (not self.preview_song_path and self.current_song_path == str(path))
         btn.set_name('song_card_active' if es_sel else 'song_card')
@@ -953,7 +1281,8 @@ class PianoPracticaApp(Gtk.Window):
         row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
         btn.add(row)
 
-        img_name, accent, desc = metadata_cancion(path.name)
+        cid = carpeta_id or self._carpeta_id_de_path(path)
+        img_name, accent, desc = metadata_cancion(path.name, cid)
         pb = self._cargar_portada_pixbuf(img_name, 62)
         if pb is not None:
             img = Gtk.Image.new_from_pixbuf(pb)
@@ -963,27 +1292,33 @@ class PianoPracticaApp(Gtk.Window):
         info = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
         info.set_valign(Gtk.Align.CENTER)
         titulo = path.stem.replace('_', ' ')
+        fav_prefix = '★ ' if path.name in self._favorites else ''
         lbl_t = Gtk.Label(xalign=0)
         lbl_t.set_line_wrap(True)
-        lbl_t.set_max_width_chars(20)
-        lbl_t.set_markup(f'<span foreground="#f8fafc" weight="bold" size="10500">{GLib.markup_escape_text(titulo)}</span>')
+        lbl_t.set_max_width_chars(21)
+        lbl_t.set_markup(
+            f'<span foreground="#f8fafc" weight="bold" size="10200">{GLib.markup_escape_text(fav_prefix + titulo)}</span>'
+        )
         info.pack_start(lbl_t, False, False, 0)
 
         lbl_d = Gtk.Label(xalign=0)
         lbl_d.set_line_wrap(True)
         lbl_d.set_max_width_chars(24)
-        lbl_d.set_markup(f'<span foreground="#94a3b8" size="8500">{GLib.markup_escape_text(desc[:58])}</span>')
+        lbl_d.set_markup(f'<span foreground="#94a3b8" size="8500">{GLib.markup_escape_text(desc[:56])}</span>')
         info.pack_start(lbl_d, False, False, 0)
 
-        midi_obj = self._obtener_midi_cacheado(str(path))
-        mins = int(midi_obj.duration // 60)
-        secs = int(midi_obj.duration % 60)
+        lbl_s = Gtk.Label(xalign=0)
         rec = self.progress.obtener_mejor(path.name)
         rec_txt = f' · 🏆 {rec["best_pct"]:.0f}%' if rec else ''
-        lbl_s = Gtk.Label(xalign=0)
+        if parse_meta or (str(path) in self._song_meta_cache):
+            midi_obj = self._obtener_midi_cacheado(str(path))
+            mins = int(midi_obj.duration // 60)
+            secs = int(midi_obj.duration % 60)
+            stats_txt = f'{mins}:{secs:02d} · {midi_obj.total_measures} comp. · {midi_obj.difficulty}{rec_txt}'
+        else:
+            stats_txt = f'MIDI listo{rec_txt}'
         lbl_s.set_markup(
-            f'<span foreground="{accent}" size="8800" weight="bold">'
-            f'{mins}:{secs:02d} · {midi_obj.total_measures} comp. · {GLib.markup_escape_text(midi_obj.difficulty)}{rec_txt}</span>'
+            f'<span foreground="{accent}" size="8800" weight="bold">{GLib.markup_escape_text(stats_txt)}</span>'
         )
         info.pack_start(lbl_s, False, False, 0)
 
@@ -994,7 +1329,8 @@ class PianoPracticaApp(Gtk.Window):
         self.preview_song_path = ruta
         self.preview_song = self._obtener_midi_cacheado(ruta)
         p = Path(ruta)
-        img_name, accent, desc = metadata_cancion(p.name)
+        cid = self._carpeta_id_de_path(p)
+        img_name, accent, desc = metadata_cancion(p.name, cid)
         pb = self._cargar_portada_pixbuf(img_name, 108)
         if pb is not None:
             self.prev_img.set_from_pixbuf(pb)
@@ -1027,6 +1363,7 @@ class PianoPracticaApp(Gtk.Window):
             f'🔴 MI: {mi} notas   ·   🔵 MD: {md} notas</span>{rec_line}{oor_txt}'
         )
 
+        self._sync_fav_btn()
         if self._active_card_path and self._active_card_path in self._card_buttons:
             self._card_buttons[self._active_card_path].set_name('song_card')
         if ruta in self._card_buttons:
@@ -4643,6 +4980,9 @@ class PianoPracticaApp(Gtk.Window):
             roll_lookahead=self.roll_lookahead,
             auto_fit_range=self.auto_fit_range,
             vertical_mode=self.vertical_mode,
+            favorite_songs=sorted(self._favorites),
+            lib_category=self._lib_category,
+            lib_sort=self._lib_sort,
         )
 
     def al_cerrar(self, *_):

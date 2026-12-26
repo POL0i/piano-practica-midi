@@ -31,6 +31,9 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
     'roll_lookahead': 3.0,
     'auto_fit_range': False,
     'vertical_mode': False,
+    'favorite_songs': [],
+    'lib_category': 'all',
+    'lib_sort': 'default',
 }
 
 
